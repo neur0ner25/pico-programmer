@@ -1,0 +1,7 @@
+/target
+*.swp
+*.swo
+*~
+.DS_Store
+PLAN.md
+FIRMWARE_SYNC_PLAN.md

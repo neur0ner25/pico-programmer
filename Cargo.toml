@@ -1,0 +1,48 @@
+[package]
+name = "pico-programmer"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Cross-platform GUI and CLI host application for pico-serprog (1.8V / 3.3V SPI NOR flash programmer)"
+readme = "README.md"
+repository = "https://github.com/neur0ner25/pico-programmer"
+
+[features]
+default = []
+# Reserved for optional offline builds bundling a serprog-only flashprog binary.
+embed-flashprog = []
+
+[profile.release]
+strip = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serialport = { version = "4", default-features = false }
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Registry",
+] }
+
+[build-dependencies]
+toml = "0.8"

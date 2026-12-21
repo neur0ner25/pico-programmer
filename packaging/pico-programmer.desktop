@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=pico-programmer
+Comment=1.8 V / 3.3 V SPI NOR Flash Programmer (pico-serprog)
+Comment[ru]=Программатор SPI NOR Flash 1.8 В / 3.3 В (pico-serprog)
+Exec=pico-programmer
+Terminal=false
+Categories=Development;Electronics;HardwareSettings;
+Keywords=spi;flash;bios;flashprog;flashrom;serprog;rp2040;

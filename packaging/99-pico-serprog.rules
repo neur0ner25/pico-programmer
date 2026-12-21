@@ -1,0 +1,16 @@
+# udev rules for pico-serprog (pico_norspi_prog_ver2, Waveshare RP2040-Zero)
+# Install to: /etc/udev/rules.d/99-pico-serprog.rules
+# Then run:   sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Prevent ModemManager from probing CDC ports with AT commands
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="cafe", ATTR{idProduct}=="4021", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Grant non-root access to logged-in user (no sudo needed)
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="cafe", ATTRS{idProduct}=="4021", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Stable symlinks for manual terminal usage
+# CDC 0 (if 00): binary serprog protocol for flashprog / flashrom
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="cafe", ATTRS{idProduct}=="4021", ENV{ID_USB_INTERFACE_NUM}=="00", SYMLINK+="pico-serprog-data"
+
+# CDC 1 (if 02): ASCII voltage & isolation control port
+ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="cafe", ATTRS{idProduct}=="4021", ENV{ID_USB_INTERFACE_NUM}=="02", SYMLINK+="pico-serprog-ctrl"
