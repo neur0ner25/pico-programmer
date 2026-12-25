@@ -10,6 +10,19 @@ use thiserror::Error;
 
 use crate::config::{BackendKind, Config};
 
+/// Official / community references for installing `flashprog` and `flashrom`.
+pub const FLASHPROG_URL: &str = "https://flashprog.org/";
+pub const FLASHPROG_GITHUB_URL: &str = "https://github.com/SourceArcade/flashprog";
+pub const FLASHROM_WIN_RELEASES_URL: &str =
+    "https://github.com/therealdreg/flashrom_build_windows_x64/releases/latest";
+pub const MSYS2_URL: &str = "https://www.msys2.org/";
+
+pub const CMD_ARCH_FLASHPROG: &str = "sudo pacman -S --needed flashprog";
+pub const CMD_ARCH_FLASHROM: &str = "sudo pacman -S --needed flashrom";
+pub const CMD_DEB_FLASHPROG: &str = "sudo apt update && sudo apt install flashprog";
+pub const CMD_DEB_FLASHROM: &str = "sudo apt update && sudo apt install flashrom";
+pub const CMD_MSYS2_FLASHROM: &str = "pacman -S mingw-w64-ucrt-x86_64-flashrom";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinarySource {
     Custom,
@@ -331,18 +344,64 @@ pub fn build_read_args(programmer: &str, chip: &str, output: &Path) -> Vec<Strin
 }
 
 pub fn build_write_args(programmer: &str, chip: &str, input: &Path, verify: bool) -> Vec<String> {
+    build_write_args_with_layout(programmer, chip, input, None, verify)
+}
+
+pub fn build_write_args_with_layout(
+    programmer: &str,
+    chip: &str,
+    input: &Path,
+    layout: Option<(&Path, &str)>,
+    verify: bool,
+) -> Vec<String> {
     let mut args = vec![
         "--progress".to_string(),
         "-p".to_string(),
         programmer.to_string(),
         "-c".to_string(),
         chip.to_string(),
-        "-w".to_string(),
-        input.to_string_lossy().to_string(),
     ];
+    if let Some((layout_path, region)) = layout {
+        args.push("-l".to_string());
+        args.push(layout_path.to_string_lossy().to_string());
+        args.push("-i".to_string());
+        args.push(region.to_string());
+        args.push("-N".to_string());
+    }
+    args.push("-w".to_string());
+    args.push(input.to_string_lossy().to_string());
     if !verify {
         args.push("-n".to_string());
     }
+    args
+}
+
+pub fn build_verify_args(programmer: &str, chip: &str, input: &Path) -> Vec<String> {
+    build_verify_args_with_layout(programmer, chip, input, None)
+}
+
+pub fn build_verify_args_with_layout(
+    programmer: &str,
+    chip: &str,
+    input: &Path,
+    layout: Option<(&Path, &str)>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--progress".to_string(),
+        "-p".to_string(),
+        programmer.to_string(),
+        "-c".to_string(),
+        chip.to_string(),
+    ];
+    if let Some((layout_path, region)) = layout {
+        args.push("-l".to_string());
+        args.push(layout_path.to_string_lossy().to_string());
+        args.push("-i".to_string());
+        args.push(region.to_string());
+        args.push("-N".to_string());
+    }
+    args.push("-v".to_string());
+    args.push(input.to_string_lossy().to_string());
     args
 }
 
@@ -637,6 +696,42 @@ fn parse_percent_prefix(s: &str) -> Option<u8> {
     parse_percent(token)
 }
 
+/// Strips repetitive `flashrom v1.8` partial-region progress resize warnings
+/// (`Current progress value ... exceeds total value ... Increasing total to ...`)
+/// while preserving any embedded progress tags (`[READ: 100%]`) and status messages.
+pub fn sanitize_backend_line(line: &str) -> String {
+    let marker = "Current progress value ";
+    if !line.contains(marker) {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len().min(256));
+    let mut rest = line;
+    while let Some(idx) = rest.find(marker) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let inc = "Increasing total to ";
+        if let Some(inc_pos) = after.find(inc) {
+            let digits_start = inc_pos + inc.len();
+            let tail = &after[digits_start..];
+            let digit_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let mut skip = digits_start + digit_len;
+            if after.as_bytes().get(skip) == Some(&b'.') {
+                skip += 1;
+            }
+            while after.as_bytes().get(skip) == Some(&b' ') {
+                skip += 1;
+            }
+            rest = &after[skip..];
+        } else {
+            // Incomplete fragment split at chunk boundary — drop noisy tail.
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
 /// Runs `program` with `args`, splitting merged stdout/stderr on both `\n` and `\r`.
 /// Sets kill-on-cancel when `cancel` becomes `true`.
 pub fn run_streaming<F>(
@@ -680,8 +775,11 @@ where
         }
         match rx.recv_timeout(std::time::Duration::from_millis(50)) {
             Ok(Ok(line)) => {
-                on_line(&line);
-                lines.push(line);
+                let clean = sanitize_backend_line(&line);
+                if !clean.is_empty() {
+                    on_line(&clean);
+                    lines.push(clean);
+                }
             }
             Ok(Err(source)) => {
                 let _ = child.kill();
@@ -709,7 +807,10 @@ where
     })
 }
 
-fn pump_chunks<R: std::io::Read>(reader: R, tx: std::sync::mpsc::Sender<Result<String, std::io::Error>>) {
+fn pump_chunks<R: std::io::Read>(
+    reader: R,
+    tx: std::sync::mpsc::Sender<Result<String, std::io::Error>>,
+) {
     let mut br = BufReader::new(reader);
     let mut buf = Vec::with_capacity(256);
     loop {
@@ -731,6 +832,11 @@ fn pump_chunks<R: std::io::Read>(reader: R, tx: std::sync::mpsc::Sender<Result<S
                 break;
             }
             buf.push(byte);
+            // Guard against multi-megabyte single lines emitted without CR/LF.
+            if buf.len() >= 4096 && (byte == b'.' || byte == b' ') {
+                emit = true;
+                break;
+            }
         }
         br.consume(consumed);
 
@@ -897,6 +1003,17 @@ Using Macronix flash chip \"MX25L6405D\" (8192 kB, SPI) on dummy.
 8388608
 ";
         assert_eq!(parse_flash_size(sample), Some(8_388_608));
+    }
+
+    #[test]
+    fn sanitizes_flashrom_partial_progress_spam() {
+        let noisy = "[READ: 100%]... Current progress value 49152 exceeds total value 16384 for stage [0]. Increasing total to 49152. Current progress value 32768 exceeds total value 16384 for stage [2]. Increasing total to 32768.Erase/write done from 0 to 7fff";
+        let clean = sanitize_backend_line(noisy);
+        assert_eq!(clean, "[READ: 100%]... Erase/write done from 0 to 7fff");
+        assert_eq!(
+            sanitize_backend_line("Verifying flash..."),
+            "Verifying flash..."
+        );
     }
 
     #[test]

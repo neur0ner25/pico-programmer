@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::backend::{
-    BackendBinary, BackendResolution, ChipInfo, Stage, detect_linux_install_hint, resolve_backend,
+    BackendBinary, BackendResolution, CMD_ARCH_FLASHPROG, CMD_ARCH_FLASHROM, CMD_DEB_FLASHPROG,
+    CMD_DEB_FLASHROM, CMD_MSYS2_FLASHROM, ChipInfo, FLASHPROG_GITHUB_URL, FLASHPROG_URL,
+    FLASHROM_WIN_RELEASES_URL, MSYS2_URL, Stage, detect_linux_install_hint, resolve_backend,
 };
 use crate::config::{BackendKind, Config};
 use crate::control::{
@@ -17,9 +19,10 @@ use crate::control::{
 use crate::discovery::enumerate_devices;
 use crate::i18n::I18n;
 use crate::session::{
-    DetectOutcome, MockMode, OpStats, ProgrammerTarget, SelectedChip, SessionError,
-    detect_step_1v8, detect_step_3v3, erase_flash, format_freq_mhz, format_size,
-    is_valid_spi_speed, prog_flash, query_flash_size, read_flash, sha256_file,
+    DetectOutcome, FileChecksums, MockMode, OpStats, ProgrammerTarget, SelectedChip, SessionError,
+    batch_flash, compute_checksums, detect_step_1v8, detect_step_3v3, erase_flash,
+    format_freq_mhz, format_size, is_valid_spi_speed, prog_flash, query_flash_size, read_flash,
+    verify_flash,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -151,7 +154,7 @@ pub enum Commands {
         #[arg(long)]
         allow_3v3: bool,
     },
-    /// Write (and verify by default) a file to flash
+    /// Write (and verify by default) a file to flash (files smaller than chip are supported)
     Prog {
         #[arg(short, long)]
         input: PathBuf,
@@ -164,6 +167,33 @@ pub enum Commands {
         #[arg(long)]
         allow_3v3: bool,
     },
+    /// Verify flash contents against a file (supports files smaller than chip)
+    Verify {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long, value_enum)]
+        voltage: Option<VoltageArg>,
+        #[arg(short, long)]
+        chip: Option<String>,
+        #[arg(long)]
+        allow_3v3: bool,
+    },
+    /// Run Batch sequence: Erase -> Program -> Verify (NO backup is created)
+    Batch {
+        #[arg(short, long)]
+        input: PathBuf,
+        #[arg(short, long, value_enum)]
+        voltage: Option<VoltageArg>,
+        #[arg(short, long)]
+        chip: Option<String>,
+        /// Skip interactive erase confirmation
+        #[arg(short, long)]
+        yes: bool,
+        #[arg(long)]
+        allow_3v3: bool,
+    },
+    /// Show install commands (Arch, Ubuntu/Debian) and Windows download links for flashprog/flashrom
+    InstallHelp,
     /// Erase the entire flash chip
     Erase {
         #[arg(short, long, value_enum)]
@@ -470,10 +500,14 @@ fn dispatch(
             )
             .map_err(|e| format_session_err(i18n, e))?;
             eprintln!();
-            if let Ok(hash) = sha256_file(&output) {
-                println!("{}", i18n.fmt("cli.sha256", &[("hash", &hash)]));
+            if let Ok(cs) = compute_checksums(&output, selected.info.size_bytes) {
+                print_checksums(&cs, i18n);
             }
             print_op_stats(&stats, i18n);
+            Ok(())
+        }
+        Commands::InstallHelp => {
+            print_install_help(i18n);
             Ok(())
         }
         Commands::Prog {
@@ -504,20 +538,23 @@ fn dispatch(
             )?;
             print_selected_chip(&selected, i18n);
 
-            let file_len = std::fs::metadata(&input)
-                .map_err(|e| e.to_string())?
-                .len();
+            let file_len = validate_input_size(&input, &selected, i18n)?;
             if let Some(chip_size) = selected.info.size_bytes
-                && file_len != chip_size
+                && file_len < chip_size
             {
-                return Err(i18n.fmt(
-                    "dialog.size_mismatch.body",
-                    &[
-                        ("file_size", &file_len.to_string()),
-                        ("chip", &selected.info.name),
-                        ("chip_size", &chip_size.to_string()),
-                    ],
-                ));
+                eprintln!(
+                    "{}",
+                    i18n.fmt(
+                        "gui.partial_note",
+                        &[
+                            ("file_size", &file_len.to_string()),
+                            ("chip_size", &chip_size.to_string()),
+                        ],
+                    )
+                );
+            }
+            if let Ok(cs) = compute_checksums(&input, selected.info.size_bytes) {
+                print_checksums(&cs, i18n);
             }
 
             let stats = prog_flash(
@@ -531,6 +568,147 @@ fn dispatch(
                 cancel,
                 |ev| {
                     eprint!("\r{} {:>3}%", stage_label(i18n, ev.stage), ev.percent);
+                    let _ = io::stderr().flush();
+                },
+                |_| {},
+            )
+            .map_err(|e| format_session_err(i18n, e))?;
+            eprintln!();
+            print_op_stats(&stats, i18n);
+            Ok(())
+        }
+        Commands::Verify {
+            input,
+            voltage,
+            chip,
+            allow_3v3,
+        } => {
+            if !input.is_file() {
+                return Err(i18n.fmt(
+                    "errors.file_missing",
+                    &[("path", &input.to_string_lossy())],
+                ));
+            }
+            let backend = resolve_backend_cli(config, i18n)?;
+            let (target, mut ctrl) = open_target(serial_filter, mock_mode, i18n)?;
+            let selected = resolve_chip(
+                &backend,
+                &target,
+                ctrl.as_mut(),
+                voltage.map(Into::into),
+                chip,
+                &config.probe_speed,
+                allow_3v3,
+                Arc::clone(&cancel),
+                i18n,
+            )?;
+            print_selected_chip(&selected, i18n);
+            let _ = validate_input_size(&input, &selected, i18n)?;
+            if let Ok(cs) = compute_checksums(&input, selected.info.size_bytes) {
+                print_checksums(&cs, i18n);
+            }
+
+            let stats = verify_flash(
+                &backend,
+                &target,
+                ctrl.as_mut(),
+                &selected,
+                &input,
+                &config.spi_speed,
+                cancel,
+                |ev| {
+                    eprint!("\r{} {:>3}%", stage_label(i18n, ev.stage), ev.percent);
+                    let _ = io::stderr().flush();
+                },
+                |_| {},
+            )
+            .map_err(|e| format_session_err(i18n, e))?;
+            eprintln!();
+            print_op_stats(&stats, i18n);
+            Ok(())
+        }
+        Commands::Batch {
+            input,
+            voltage,
+            chip,
+            yes,
+            allow_3v3,
+        } => {
+            if !input.is_file() {
+                return Err(i18n.fmt(
+                    "errors.file_missing",
+                    &[("path", &input.to_string_lossy())],
+                ));
+            }
+            let backend = resolve_backend_cli(config, i18n)?;
+            let (target, mut ctrl) = open_target(serial_filter, mock_mode, i18n)?;
+            let selected = resolve_chip(
+                &backend,
+                &target,
+                ctrl.as_mut(),
+                voltage.map(Into::into),
+                chip,
+                &config.probe_speed,
+                allow_3v3,
+                Arc::clone(&cancel),
+                i18n,
+            )?;
+            print_selected_chip(&selected, i18n);
+
+            let file_len = validate_input_size(&input, &selected, i18n)?;
+            let is_partial = selected.info.size_bytes.is_some_and(|cs| file_len < cs);
+            let file_name = input
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| input.to_string_lossy().into_owned());
+
+            if !yes {
+                if !io::stdin().is_terminal() {
+                    return Err(i18n.t("errors.batch_confirm_required").to_string());
+                }
+                let body_key = if is_partial {
+                    "dialog.batch.body_partial"
+                } else {
+                    "dialog.batch.body"
+                };
+                let warn = i18n.fmt(
+                    body_key,
+                    &[
+                        ("chip", &selected.info.name),
+                        ("size", &format_size(selected.info.size_bytes)),
+                        ("voltage", i18n.t(selected.voltage.label_key())),
+                        ("file", &file_name),
+                        ("file_size", &format_size(Some(file_len))),
+                    ],
+                );
+                eprintln!("{warn}");
+                if !prompt_yes_no(i18n.t("cli.prompt_erase_question")) {
+                    return Err(i18n.t("errors.cancelled").to_string());
+                }
+            }
+
+            if let Ok(cs) = compute_checksums(&input, selected.info.size_bytes) {
+                print_checksums(&cs, i18n);
+            }
+
+            let stats = batch_flash(
+                &backend,
+                &target,
+                ctrl.as_mut(),
+                &selected,
+                &input,
+                &config.spi_speed,
+                cancel,
+                |bp| {
+                    let prefix = i18n.fmt(
+                        "gui.batch_step",
+                        &[
+                            ("step", &bp.step.to_string()),
+                            ("total", &bp.total_steps.to_string()),
+                            ("stage", stage_label(i18n, bp.event.stage)),
+                        ],
+                    );
+                    eprint!("\r{prefix} {:>3}%", bp.event.percent);
                     let _ = io::stderr().flush();
                 },
                 |_| {},
@@ -610,10 +788,17 @@ fn open_target(
             "{}",
             i18n.fmt("cli.mock_notice", &[("name", mode.name())])
         );
+        let backing_image = match mode {
+            MockMode::None => None,
+            _ => Some(
+                std::env::temp_dir()
+                    .join(format!("pico-programmer-{}.bin", mode.name().to_ascii_lowercase())),
+            ),
+        };
         return Ok((
             ProgrammerTarget::Mock {
                 mode,
-                backing_image: None,
+                backing_image,
             },
             Box::new(MockControlClient::default()),
         ));
@@ -654,9 +839,11 @@ fn resolve_backend_cli(config: &mut Config, i18n: &I18n) -> Result<BackendBinary
                 return Ok(binary);
             }
             BackendResolution::MissingBoth => {
+                print_install_help(i18n);
                 return Err(i18n.t("errors.no_backend").to_string());
             }
             BackendResolution::MissingSelected { kind } => {
+                print_install_help(i18n);
                 return Err(i18n.fmt(
                     "errors.backend_missing",
                     &[("backend", kind.display_name())],
@@ -665,6 +852,7 @@ fn resolve_backend_cli(config: &mut Config, i18n: &I18n) -> Result<BackendBinary
             BackendResolution::PromptInstallFlashprog { flashrom_available } => {
                 let has_fr = flashrom_available.is_some();
                 if !io::stdin().is_terminal() {
+                    print_install_help(i18n);
                     return if has_fr {
                         Err(i18n.t("dialog.missing_flashprog.body_with_flashrom").to_string())
                     } else {
@@ -681,6 +869,7 @@ fn resolve_backend_cli(config: &mut Config, i18n: &I18n) -> Result<BackendBinary
                         i18n.t("dialog.missing_flashprog.body_no_fallback")
                     }
                 );
+                print_install_help(i18n);
                 let prompt = if has_fr {
                     i18n.t("cli.prompt_backend_choice")
                 } else {
@@ -884,10 +1073,92 @@ fn format_control_err(i18n: &I18n, err: ControlError) -> String {
 fn format_session_err(i18n: &I18n, err: SessionError) -> String {
     match err {
         SessionError::PowerRejected => i18n.t("errors.power_rejected").to_string(),
+        SessionError::EmptyFile => i18n.t("errors.empty_file").to_string(),
+        SessionError::FileTooLarge {
+            file_size,
+            chip_size,
+        } => i18n.fmt(
+            "errors.file_too_large",
+            &[
+                ("file_size", &file_size.to_string()),
+                ("chip_size", &chip_size.to_string()),
+            ],
+        ),
         SessionError::Control(e) => format_control_err(i18n, e),
         SessionError::Cancelled => i18n.t("errors.cancelled").to_string(),
         other => other.to_string(),
     }
+}
+
+fn validate_input_size(
+    input: &PathBuf,
+    selected: &SelectedChip,
+    i18n: &I18n,
+) -> Result<u64, String> {
+    let file_len = std::fs::metadata(input).map_err(|e| e.to_string())?.len();
+    if file_len == 0 {
+        return Err(i18n.t("errors.empty_file").to_string());
+    }
+    if let Some(chip_size) = selected.info.size_bytes
+        && file_len > chip_size
+    {
+        return Err(i18n.fmt(
+            "errors.file_too_large",
+            &[
+                ("file_size", &file_len.to_string()),
+                ("chip_size", &chip_size.to_string()),
+            ],
+        ));
+    }
+    Ok(file_len)
+}
+
+fn print_checksums(cs: &FileChecksums, i18n: &I18n) {
+    println!("{}", i18n.t("gui.checksums_header"));
+    if let (Some(p_acc), Some(p_twos)) = (cs.padded_byte_acc, cs.padded_twos_comp) {
+        println!(
+            "  {}: {} ({})",
+            i18n.t("gui.byte_acc"),
+            FileChecksums::format_hex32(cs.dediprog_byte_acc),
+            i18n.fmt("gui.padded_suffix", &[("sum", &FileChecksums::format_hex32(p_acc))])
+        );
+        println!(
+            "  {}: {} ({})",
+            i18n.t("gui.twos_comp"),
+            FileChecksums::format_hex32(cs.dediprog_twos_comp),
+            i18n.fmt("gui.padded_suffix", &[("sum", &FileChecksums::format_hex32(p_twos))])
+        );
+    } else {
+        println!(
+            "  {}: {}",
+            i18n.t("gui.byte_acc"),
+            FileChecksums::format_hex32(cs.dediprog_byte_acc)
+        );
+        println!(
+            "  {}: {}",
+            i18n.t("gui.twos_comp"),
+            FileChecksums::format_hex32(cs.dediprog_twos_comp)
+        );
+    }
+    println!("  {}", i18n.fmt("cli.sha256", &[("hash", &cs.sha256)]));
+}
+
+fn print_install_help(i18n: &I18n) {
+    println!("{}", i18n.t("gui.install_links_title"));
+    println!();
+    println!("{}", i18n.t("gui.install_arch"));
+    println!("  {CMD_ARCH_FLASHPROG}");
+    println!("  {CMD_ARCH_FLASHROM}");
+    println!();
+    println!("{}", i18n.t("gui.install_deb"));
+    println!("  {CMD_DEB_FLASHPROG}");
+    println!("  {CMD_DEB_FLASHROM}");
+    println!();
+    println!("{}", i18n.t("gui.install_windows"));
+    println!("  flashrom: {FLASHROM_WIN_RELEASES_URL}");
+    println!("  MSYS2:    {MSYS2_URL}  ->  {CMD_MSYS2_FLASHROM}");
+    println!("  flashprog: {FLASHPROG_URL} ({FLASHPROG_GITHUB_URL})");
+    println!("  {}", i18n.t("gui.install_win_note"));
 }
 
 fn print_op_stats(stats: &OpStats, i18n: &I18n) {

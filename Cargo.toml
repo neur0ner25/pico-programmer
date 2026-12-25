@@ -1,6 +1,6 @@
 [package]
 name = "pico-programmer"
-version = "0.1.0"
+version = "0.2.0-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "Cross-platform GUI and CLI host application for pico-serprog (1.8V / 3.3V SPI NOR flash programmer)"

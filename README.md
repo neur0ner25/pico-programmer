@@ -17,7 +17,10 @@ PCB rev `V1.2`) **1.8 V / 3.3 V** SPI NOR flash programmer.
 - **Safety-first voltage & isolation workflow (`pico-serprog` `v0.3-alpha` / PCB `V1.2`):**
   - separates dual USB-CDC ports (`VID:PID 0xCafe:0x4021`) by OS USB interface metadata (`if 00` / `MI_00` Data, `if 02` / `MI_02` Control) without probing binary `CDC 0`;
   - **`Detect` always tries `1.8 V` first**; if nothing responds, drops to `0 V` and asks for confirmation with an explicit warning before probing at `3.3 V`;
-  - **`Read`, `Prog`, and `Erase` stay locked** until a chip is selected from the `Detect` results;
+  - **`Read`, `Prog`, `Verify`, `Batch`, and `Erase` stay locked** until a chip is selected from the `Detect` results;
+  - **`Batch` runs Erase → Program → Verify** in one session without creating a backup;
+  - **Smaller-than-chip images supported** on `Prog`, `Verify`, and `Batch` (via temporary `0xFF`-padded image and layout region);
+  - **Checksums:** Dediprog **`ByteACC`** (32-bit byte sum), **`2's Comp`** (`~sum + 1`, plus `0xFF`-padded chip values for partial files), and **`SHA-256`** for both the selected file and read dumps;
   - RAII `PowerGuard` guarantees `off` on completion, error, cancellation, or `Ctrl+C`, and verifies `ACTIVE=OFF` + `ISOL=0` (`GP8` / `SPI_PROG#`);
   - displays hardware-matched voltage status (`OFF 0 V` gray, `1.8 V` yellow, `3.3 V` blue) and `ISOL: Hi-Z` / `ISOL: ON` badge;
   - built-in **multimeter power self-test** (`test 1v8` / `test 3v3` / `test off`, 30 s auto-off) with disconnect-board confirmation.
@@ -47,13 +50,24 @@ pico-programmer list
 pico-programmer detect                         # 1.8 V -> prompt before 3.3 V -> choose chip
 pico-programmer detect --allow-3v3             # non-interactive scripts
 pico-programmer read -o dump.bin               # runs detect automatically if -c/-v omitted
-pico-programmer prog -i bios.bin               # verifies after write by default
+pico-programmer prog -i bios.bin               # verifies after write by default; supports smaller files
+pico-programmer verify -i bios.bin             # verify flash against selected file
+pico-programmer batch -i bios.bin              # Erase -> Program -> Verify (NO backup)
 pico-programmer erase
+pico-programmer install-help                   # install commands & Windows download links
 pico-programmer test 1v8                       # multimeter check (disconnect target board!)
 pico-programmer off                            # emergency MODE=OFF (0 V)
 pico-programmer --lang en --backend flashrom config --show
 pico-programmer config --reset-prompts
 ```
+
+## Installing `flashprog` / `flashrom`
+
+| Platform | `flashprog` (default) | `flashrom` |
+|---|---|---|
+| **Arch Linux** | `sudo pacman -S --needed flashprog` | `sudo pacman -S --needed flashrom` |
+| **Ubuntu / Debian** | `sudo apt update && sudo apt install flashprog` | `sudo apt update && sudo apt install flashrom` |
+| **Windows (binaries)** | No official upstream `.exe` yet — see [flashprog.org](https://flashprog.org/) / [SourceArcade/flashprog](https://github.com/SourceArcade/flashprog) | [therealdreg/flashrom_build_windows_x64](https://github.com/therealdreg/flashrom_build_windows_x64/releases/latest) or [MSYS2](https://www.msys2.org/): `pacman -S mingw-w64-ucrt-x86_64-flashrom` |
 
 ## Platform Setup
 
@@ -64,13 +78,6 @@ Install [`packaging/99-pico-serprog.rules`](packaging/99-pico-serprog.rules) for
 ```bash
 sudo cp packaging/99-pico-serprog.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-Then install `flashprog` (and optionally `flashrom`):
-
-```bash
-# Arch Linux
-sudo pacman -S --needed flashprog flashrom
 ```
 
 ### Windows (10 / 11)
