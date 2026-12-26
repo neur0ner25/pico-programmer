@@ -24,7 +24,8 @@ use crate::backend::{
     BackendBinary, BackendError, ChipInfo, ProbeResult, ProgressEvent, ProgressParser, Stage,
     build_erase_args, build_flash_size_args, build_probe_args, build_read_args,
     build_verify_args_with_layout, build_write_args_with_layout, format_command_display,
-    format_serprog_param, parse_flash_size, parse_probe_output, run_streaming,
+    format_serprog_param, is_power_rejected_line, parse_flash_size, parse_probe_output,
+    run_streaming, run_streaming_bounded,
 };
 use crate::control::{ControlClient, ControlError, CtrlStatus, Voltage};
 use crate::discovery::DevicePorts;
@@ -36,6 +37,7 @@ pub const PROBE_SPI_SPEEDS: &[&str] = &["1M", "2M", "4M", "8M"];
 
 const PARTIAL_REGION_NAME: &str = "partial";
 const WRITE_GRANULARITY_BYTES: u64 = 256;
+const MAX_OP_OUTPUT_LINES: usize = 256;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_valid_spi_speed(speed: &str) -> bool {
@@ -68,6 +70,28 @@ pub struct FileChecksums {
 impl FileChecksums {
     pub fn format_hex32(val: u32) -> String {
         format!("0x{val:08X}")
+    }
+
+    /// Recomputes full-chip `0xFF`-padded Dediprog checksums in O(1) without re-reading disk.
+    pub fn with_chip_size(&self, chip_size: Option<u64>) -> Self {
+        let (padded_chip_size, padded_byte_acc, padded_twos_comp) = match chip_size {
+            Some(cs) if self.file_size < cs => {
+                let remaining = cs - self.file_size;
+                let ff_sum = remaining.wrapping_mul(0xFF) as u32;
+                let padded_acc = self.dediprog_byte_acc.wrapping_add(ff_sum);
+                (Some(cs), Some(padded_acc), Some(padded_acc.wrapping_neg()))
+            }
+            _ => (None, None, None),
+        };
+        Self {
+            file_size: self.file_size,
+            dediprog_byte_acc: self.dediprog_byte_acc,
+            dediprog_twos_comp: self.dediprog_twos_comp,
+            padded_chip_size,
+            padded_byte_acc,
+            padded_twos_comp,
+            sha256: self.sha256.clone(),
+        }
     }
 }
 
@@ -153,10 +177,13 @@ impl MockMode {
         if let Some(img) = backing_image
             && base.contains("emulate=")
         {
-            format!("{base},image={}", img.display())
-        } else {
-            base
+            let img_str = img.to_string_lossy();
+            // flashprog/flashrom split `-p` arguments on ',', so omit `image=` if path contains ','.
+            if !img_str.contains(',') {
+                return format!("{base},image={img_str}");
+            }
         }
+        base
     }
 }
 
@@ -222,6 +249,13 @@ pub enum SessionError {
         backend: String,
         code: Option<i32>,
     },
+    #[error("verification failed: contents differ from file")]
+    VerifyMismatch {
+        backend: String,
+        detail: Option<String>,
+    },
+    #[error("safe power-off could not be confirmed: {0}")]
+    SafeOffFailed(String),
     #[error("programmer rejected SPI command (MODE=OFF / S_NAK — white LED flash)")]
     PowerRejected,
     #[error("probe error: {0}")]
@@ -235,13 +269,7 @@ pub enum SessionError {
 /// Checks if backend output indicates the firmware rejected an SPI command with `S_NAK`
 /// (typically because `MODE=OFF` after USB suspend/reset or an external `off` command).
 pub fn looks_like_power_rejected(lines: &[String]) -> bool {
-    lines.iter().any(|l| {
-        let low = l.to_ascii_lowercase();
-        low.contains("command failed") && low.contains("nak")
-            || low.contains("received nak")
-            || low.contains("s_cmd_s_pin_state")
-            || low.contains("programmer rejected")
-    })
+    lines.iter().any(|l| is_power_rejected_line(l))
 }
 
 /// RAII guard that guarantees `off` is sent to CDC 1 when leaving any powered scope.
@@ -261,7 +289,10 @@ impl<'a> PowerGuard<'a> {
 
     pub fn disarm(mut self) -> Result<Option<CtrlStatus>, ControlError> {
         self.active = false;
-        self.ctrl.off()?;
+        if let Err(_first_err) = self.ctrl.off() {
+            std::thread::sleep(Duration::from_millis(100));
+            self.ctrl.off()?;
+        }
         Ok(self.ctrl.status().ok())
     }
 }
@@ -344,11 +375,18 @@ fn align_up(value: u64, gran: u64) -> u64 {
     }
 }
 
-/// Validates `input_path` against `chip_size` and prepares a temporary `0xFF`-padded copy
+/// Validates `input_path` against `chip_size` and prepares a temporary padded copy
 /// plus `write_layout` (256 B-aligned for `flashprog`) and exact `verify_layout` when smaller.
+///
+/// When `pad_tail_with_ff` is `true` (used by `batch_flash`, which runs `-w` without `-l`),
+/// the entire tail `file_size..chip_size` is filled with real `0xFF` bytes.
+/// When `false` (used by partial `prog_flash` and `verify_flash` with `-l -i partial -N`),
+/// only the aligned gap `file_size..write_len_aligned` (<= 255 B) is written as `0xFF` and
+/// the rest of the file is extended instantaneously with `set_len(chip_size)`.
 pub fn prepare_image_for_chip(
     input_path: &Path,
     chip_size: Option<u64>,
+    pad_tail_with_ff: bool,
 ) -> Result<PreparedImage, SessionError> {
     let file_size = fs::metadata(input_path)?.len();
     if file_size == 0 {
@@ -386,8 +424,9 @@ pub fn prepare_image_for_chip(
     let padded_image = dir.join("padded.bin");
     let write_layout = dir.join("write.layout");
     let verify_layout = dir.join("verify.layout");
+    let write_len_aligned = align_up(file_size, WRITE_GRANULARITY_BYTES).min(chip_size);
 
-    // Stream input file and pad remaining bytes with 0xFF.
+    // Stream input file and pad either the full tail (Batch) or only the <=255 B alignment gap.
     let mut src = File::open(input_path)?;
     let mut dst = File::create(&padded_image)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -399,16 +438,23 @@ pub fn prepare_image_for_chip(
         dst.write_all(&buf[..n])?;
     }
 
+    let ff_target = if pad_tail_with_ff {
+        chip_size
+    } else {
+        write_len_aligned
+    };
     let ff_buf = vec![0xFFu8; 64 * 1024];
-    let mut remaining = chip_size - file_size;
+    let mut remaining = ff_target.saturating_sub(file_size);
     while remaining > 0 {
         let step = remaining.min(ff_buf.len() as u64) as usize;
         dst.write_all(&ff_buf[..step])?;
         remaining -= step as u64;
     }
     dst.flush()?;
+    if !pad_tail_with_ff && ff_target < chip_size {
+        dst.set_len(chip_size)?;
+    }
 
-    let write_len_aligned = align_up(file_size, WRITE_GRANULARITY_BYTES).min(chip_size);
     fs::write(
         &write_layout,
         format!("00000000:{:08x} {PARTIAL_REGION_NAME}\n", write_len_aligned - 1),
@@ -431,6 +477,46 @@ pub fn prepare_image_for_chip(
     })
 }
 
+fn check_disarm_result(
+    disarm: Result<Option<CtrlStatus>, ControlError>,
+    check_hw_status: bool,
+    on_line: &mut impl FnMut(&str),
+) -> (Option<u32>, Option<bool>, bool, Option<String>) {
+    match disarm {
+        Ok(Some(st)) => {
+            let warn = check_hw_status && !st.is_safe_idle();
+            let msg = warn.then(|| {
+                let m = format!(
+                    "WARN: device post-off status is ACTIVE={:?} ISOL={:?}",
+                    st.active, st.isolated
+                );
+                on_line(&m);
+                m
+            });
+            (
+                (check_hw_status && st.freq_hz > 0).then_some(st.freq_hz),
+                st.isolated,
+                warn,
+                msg,
+            )
+        }
+        Ok(None) => {
+            if check_hw_status {
+                let m = "WARN: could not read post-off status from device".to_string();
+                on_line(&m);
+                (None, None, true, Some(m))
+            } else {
+                (None, None, false, None)
+            }
+        }
+        Err(e) => {
+            let m = format!("WARN: failed to send OFF command: {e}");
+            on_line(&m);
+            (None, None, true, Some(m))
+        }
+    }
+}
+
 pub fn probe_at_voltage(
     backend: &BackendBinary,
     target: &ProgrammerTarget,
@@ -446,13 +532,19 @@ pub fn probe_at_voltage(
 
     let guard = PowerGuard::arm(ctrl, voltage)?;
     let out = run_streaming(&backend.path, &args, cancel, &mut on_line);
-    let _post_status = guard.disarm();
+    let (_, _, safe_off_warn, safe_off_msg) =
+        check_disarm_result(guard.disarm(), target.is_hardware(), &mut on_line);
 
     let out = out?;
+    if safe_off_warn {
+        return Err(SessionError::SafeOffFailed(
+            safe_off_msg.unwrap_or_default(),
+        ));
+    }
     if out.cancelled {
         return Err(SessionError::Cancelled);
     }
-    if looks_like_power_rejected(&out.lines) {
+    if out.power_rejected {
         return Err(SessionError::PowerRejected);
     }
 
@@ -541,13 +633,19 @@ pub fn query_flash_size(
 
     let guard = PowerGuard::arm(ctrl, voltage)?;
     let out = run_streaming(&backend.path, &args, cancel, &mut on_line);
-    let _post_status = guard.disarm();
+    let (_, _, safe_off_warn, safe_off_msg) =
+        check_disarm_result(guard.disarm(), target.is_hardware(), &mut on_line);
 
     let out = out?;
+    if safe_off_warn {
+        return Err(SessionError::SafeOffFailed(
+            safe_off_msg.unwrap_or_default(),
+        ));
+    }
     if out.cancelled {
         return Err(SessionError::Cancelled);
     }
-    if looks_like_power_rejected(&out.lines) {
+    if out.power_rejected {
         return Err(SessionError::PowerRejected);
     }
     Ok(parse_flash_size(&out.lines.join("\n")))
@@ -597,7 +695,7 @@ pub fn prog_flash(
     mut on_progress: impl FnMut(ProgressEvent),
     mut on_line: impl FnMut(&str),
 ) -> Result<OpStats, SessionError> {
-    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes)?;
+    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes, false)?;
     let param = target.programmer_param(selected.voltage, spi_speed);
 
     if let PreparedImage::Partial {
@@ -618,40 +716,18 @@ pub fn prog_flash(
         }
     }
 
-    let mut steps = Vec::new();
-    if prepared.is_partial() && verify {
-        // Verify exact 0..file_size range cleanly after writing the 256 B-aligned region.
-        steps.push((
-            Stage::Writing,
-            build_write_args_with_layout(
-                &param,
-                &selected.info.name,
-                prepared.image_path(),
-                prepared.write_layout(),
-                false,
-            ),
-        ));
-        steps.push((
-            Stage::Verifying,
-            build_verify_args_with_layout(
-                &param,
-                &selected.info.name,
-                prepared.image_path(),
-                prepared.verify_layout(),
-            ),
-        ));
-    } else {
-        steps.push((
-            Stage::Writing,
-            build_write_args_with_layout(
-                &param,
-                &selected.info.name,
-                prepared.image_path(),
-                prepared.write_layout(),
-                verify,
-            ),
-        ));
-    }
+    // Single backend invocation keeps VCC_SW and GP8 (SPI_PROG#) asserted continuously
+    // across write and verify without releasing target isolation mid-operation.
+    let steps = vec![(
+        Stage::Writing,
+        build_write_args_with_layout(
+            &param,
+            &selected.info.name,
+            prepared.image_path(),
+            prepared.write_layout(),
+            verify,
+        ),
+    )];
 
     let mut stats = run_powered_steps(
         backend,
@@ -679,7 +755,7 @@ pub fn verify_flash(
     mut on_progress: impl FnMut(ProgressEvent),
     mut on_line: impl FnMut(&str),
 ) -> Result<OpStats, SessionError> {
-    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes)?;
+    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes, false)?;
     let param = target.programmer_param(selected.voltage, spi_speed);
 
     if let PreparedImage::Partial {
@@ -734,43 +810,33 @@ pub fn batch_flash(
     mut on_batch_progress: impl FnMut(BatchProgress),
     mut on_line: impl FnMut(&str),
 ) -> Result<OpStats, SessionError> {
-    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes)?;
+    let prepared = prepare_image_for_chip(input_path, selected.info.size_bytes, true)?;
     let param = target.programmer_param(selected.voltage, spi_speed);
 
     if let PreparedImage::Partial {
         file_size,
         chip_size,
-        write_len_aligned,
         ..
     } = &prepared
     {
         on_line(&format!(
-            "Batch partial image: {file_size} / {chip_size} B (chip erased to 0xFF first, write region {write_len_aligned} B, exact verify {file_size} B)"
+            "Batch partial image: {file_size} / {chip_size} B (single-session erase/write/verify with 0xFF-padded full image)"
         ));
     }
 
-    let steps = vec![
-        (Stage::Erasing, build_erase_args(&param, &selected.info.name)),
-        (
-            Stage::Writing,
-            build_write_args_with_layout(
-                &param,
-                &selected.info.name,
-                prepared.image_path(),
-                prepared.write_layout(),
-                false,
-            ),
+    // Run as a single `-w <full_or_0xFF_padded_image>` invocation (with built-in verify) so
+    // `VCC_SW` and `GP8` (`SPI_PROG#` isolation) stay asserted continuously without dropping
+    // target isolation between Erase, Write, and Verify.
+    let steps = vec![(
+        Stage::Erasing,
+        build_write_args_with_layout(
+            &param,
+            &selected.info.name,
+            prepared.image_path(),
+            None,
+            true,
         ),
-        (
-            Stage::Verifying,
-            build_verify_args_with_layout(
-                &param,
-                &selected.info.name,
-                prepared.image_path(),
-                prepared.verify_layout(),
-            ),
-        ),
-    ];
+    )];
 
     let mut stats = run_powered_steps(
         backend,
@@ -779,14 +845,12 @@ pub fn batch_flash(
         target.is_hardware(),
         &steps,
         cancel,
-        |step_idx, mut ev| {
-            let step_num = (step_idx + 1) as u8;
-            match step_num {
-                1 => ev.stage = Stage::Erasing,
-                2 => ev.stage = Stage::Writing,
-                3 => ev.stage = Stage::Verifying,
-                _ => {}
-            }
+        |_step_idx, ev| {
+            let step_num = match ev.stage {
+                Stage::Probing | Stage::Reading | Stage::Erasing => 1,
+                Stage::Writing => 2,
+                Stage::Verifying => 3,
+            };
             on_batch_progress(BatchProgress {
                 step: step_num,
                 total_steps: 3,
@@ -856,12 +920,22 @@ fn run_powered_steps(
         );
 
         let mut parser = ProgressParser::new();
-        let out = match run_streaming(&backend.path, args, Arc::clone(&cancel), |line| {
-            for ev in parser.feed_line(line) {
-                on_progress(idx, ev);
-            }
-            on_line(line);
-        }) {
+        let mut saw_verify_stage = *initial_stage == Stage::Verifying;
+        let out = match run_streaming_bounded(
+            &backend.path,
+            args,
+            Arc::clone(&cancel),
+            Some(MAX_OP_OUTPUT_LINES),
+            |line| {
+                for ev in parser.feed_line(line) {
+                    if ev.stage == Stage::Verifying {
+                        saw_verify_stage = true;
+                    }
+                    on_progress(idx, ev);
+                }
+                on_line(line);
+            },
+        ) {
             Ok(out) => out,
             Err(e) => {
                 step_result = Err(e.into());
@@ -873,39 +947,29 @@ fn run_powered_steps(
             step_result = Err(SessionError::Cancelled);
             break;
         }
-        if looks_like_power_rejected(&out.lines) {
+        if out.power_rejected {
             step_result = Err(SessionError::PowerRejected);
             break;
         }
         if !out.success {
-            step_result = Err(SessionError::CommandFailed {
-                backend: backend.kind.display_name().to_string(),
-                code: out.exit_code,
-            });
+            if out.verify_failed || (saw_verify_stage && out.exit_code == Some(3)) {
+                step_result = Err(SessionError::VerifyMismatch {
+                    backend: backend.kind.display_name().to_string(),
+                    detail: out.verify_detail,
+                });
+            } else {
+                step_result = Err(SessionError::CommandFailed {
+                    backend: backend.kind.display_name().to_string(),
+                    code: out.exit_code,
+                });
+            }
             break;
         }
     }
 
     let duration = started.elapsed();
-    let post_status = guard.disarm().ok().flatten();
-
-    let (actual_freq_hz, post_status_isolated, safe_off_warning) = match post_status {
-        Some(st) => {
-            let warn = check_hw_status && !st.is_safe_idle();
-            if warn {
-                on_line(&format!(
-                    "WARN: device post-off status is ACTIVE={:?} ISOL={:?}",
-                    st.active, st.isolated
-                ));
-            }
-            (
-                (check_hw_status && st.freq_hz > 0).then_some(st.freq_hz),
-                st.isolated,
-                warn,
-            )
-        }
-        None => (None, None, false),
-    };
+    let (actual_freq_hz, post_status_isolated, safe_off_warning, _) =
+        check_disarm_result(guard.disarm(), check_hw_status, on_line);
 
     step_result?;
 
@@ -1025,6 +1089,10 @@ mod tests {
         assert_eq!(cs.padded_twos_comp, Some((!0x0000_0501u32).wrapping_add(1)));
         assert_eq!(cs.sha256.len(), 64);
 
+        // Test `O(1)` with_chip_size matches full recompute.
+        let base_cs = compute_checksums(&file, None).unwrap();
+        assert_eq!(base_cs.with_chip_size(Some(8)), cs);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1040,14 +1108,14 @@ mod tests {
         let empty = dir.join("empty.bin");
         fs::write(&empty, []).unwrap();
         assert!(matches!(
-            prepare_image_for_chip(&empty, Some(1024)),
+            prepare_image_for_chip(&empty, Some(1024), true),
             Err(SessionError::EmptyFile)
         ));
 
         let big = dir.join("big.bin");
         fs::write(&big, vec![0xAA; 2048]).unwrap();
         assert!(matches!(
-            prepare_image_for_chip(&big, Some(1024)),
+            prepare_image_for_chip(&big, Some(1024), true),
             Err(SessionError::FileTooLarge {
                 file_size: 2048,
                 chip_size: 1024
@@ -1056,8 +1124,9 @@ mod tests {
 
         let small = dir.join("small.bin");
         fs::write(&small, vec![0x55; 300]).unwrap();
-        let prep = prepare_image_for_chip(&small, Some(1024)).unwrap();
-        let temp_dir_path = match &prep {
+        // Full 0xFF-padded mode (used by Batch)
+        let prep_full = prepare_image_for_chip(&small, Some(1024), true).unwrap();
+        let temp_dir_path = match &prep_full {
             PreparedImage::Partial {
                 file_size,
                 chip_size,
@@ -1083,10 +1152,43 @@ mod tests {
             }
             PreparedImage::Full { .. } => panic!("expected Partial"),
         };
-        drop(prep);
+        drop(prep_full);
         assert!(!temp_dir_path.exists(), "temp partial dir must be cleaned up on Drop");
 
+        // Sparse tail mode (used by partial Prog/Verify with layout)
+        let prep_sparse = prepare_image_for_chip(&small, Some(1024), false).unwrap();
+        match &prep_sparse {
+            PreparedImage::Partial { temp, .. } => {
+                let padded = fs::read(&temp.padded_image).unwrap();
+                assert_eq!(padded.len(), 1024);
+                assert!(padded[..300].iter().all(|&b| b == 0x55));
+                assert!(padded[300..512].iter().all(|&b| b == 0xFF));
+            }
+            PreparedImage::Full { .. } => panic!("expected Partial"),
+        }
+        drop(prep_sparse);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn power_guard_retries_off_and_reports_persistent_failure() {
+        let mut ctrl = MockControlClient::default();
+        // Succeeds on retry (1 transient error)
+        ctrl.state.lock().unwrap().fail_off_count = 1;
+        let guard = PowerGuard::arm(&mut ctrl, Voltage::V18).unwrap();
+        assert!(guard.disarm().is_ok());
+        assert_eq!(ctrl.snapshot().current_mode, Voltage::Off);
+
+        // Fails both attempts -> returns Err and check_disarm_result warns
+        ctrl.state.lock().unwrap().fail_off_count = 2;
+        let guard = PowerGuard::arm(&mut ctrl, Voltage::V33).unwrap();
+        let mut logs = Vec::new();
+        let (_, _, warn, _) = check_disarm_result(guard.disarm(), true, &mut |l| {
+            logs.push(l.to_string());
+        });
+        assert!(warn);
+        assert!(logs.iter().any(|l| l.contains("WARN: failed to send OFF")));
     }
 
     #[test]

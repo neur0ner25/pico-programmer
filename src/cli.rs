@@ -933,13 +933,13 @@ fn resolve_chip(
             cancel,
             |_| {},
         )
-        .ok()
-        .flatten();
+        .map_err(|e| format_session_err(i18n, e))?
+        .ok_or_else(|| i18n.t("errors.invalid_size").to_string())?;
         return Ok(SelectedChip {
             info: ChipInfo {
                 vendor: None,
                 name: chip_name,
-                size_bytes,
+                size_bytes: Some(size_bytes),
                 bus: Some("SPI".to_string()),
             },
             voltage,
@@ -1001,7 +1001,7 @@ fn run_detect_interactive(
 
     let mut chosen = choose_chip_interactive(chips, voltage, i18n)?;
     if chosen.size_bytes.is_none() {
-        chosen.size_bytes = query_flash_size(
+        let bytes = query_flash_size(
             backend,
             target,
             ctrl,
@@ -1011,8 +1011,9 @@ fn run_detect_interactive(
             cancel,
             |_| {},
         )
-        .ok()
-        .flatten();
+        .map_err(|e| format_session_err(i18n, e))?
+        .ok_or_else(|| i18n.t("errors.invalid_size").to_string())?;
+        chosen.size_bytes = Some(bytes);
     }
 
     Ok(SelectedChip {
@@ -1084,6 +1085,13 @@ fn format_session_err(i18n: &I18n, err: SessionError) -> String {
                 ("chip_size", &chip_size.to_string()),
             ],
         ),
+        SessionError::VerifyMismatch { detail, .. } => match detail {
+            Some(d) => format!("{}: {d}", i18n.t("result.verify_mismatch_title")),
+            None => i18n.t("result.verify_mismatch_title").to_string(),
+        },
+        SessionError::SafeOffFailed(msg) => {
+            format!("{} ({msg})", i18n.t("errors.safe_off_warning"))
+        }
         SessionError::Control(e) => format_control_err(i18n, e),
         SessionError::Cancelled => i18n.t("errors.cancelled").to_string(),
         other => other.to_string(),

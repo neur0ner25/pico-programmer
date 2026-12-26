@@ -17,7 +17,7 @@
 //! `SPI_ISOLATE_DELAY_MS` (10 ms) + `RAIL_SETTLE_DELAY_MS` (15 ms).
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -255,15 +255,33 @@ impl SerialControlClient {
         self.port.write_all(payload.as_bytes())?;
         self.port.flush()?;
 
-        let mut reader = BufReader::new(&mut self.port);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            return Err(ControlError::UnexpectedResponse(
-                "empty response (EOF)".to_string(),
-            ));
+        // Read byte-by-byte until '\n' so no trailing bytes from multi-line replies
+        // are ever swallowed and discarded by a temporary BufReader buffer.
+        let mut buf = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        loop {
+            match self.port.read(&mut byte) {
+                Ok(0) => {
+                    if buf.is_empty() {
+                        return Err(ControlError::UnexpectedResponse(
+                            "empty response (EOF)".to_string(),
+                        ));
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    if byte[0] != b'\r' && buf.len() < 1024 {
+                        buf.push(byte[0]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(line.trim().to_string())
+        Ok(String::from_utf8_lossy(&buf).trim().to_string())
     }
 }
 
@@ -319,6 +337,7 @@ pub struct MockControlState {
     pub has_isolation_field: bool,
     pub freq_hz: u32,
     pub fail_next_test: Option<ControlErrorKind>,
+    pub fail_off_count: u32,
     pub history: Vec<Voltage>,
     pub hw: String,
     pub fw: String,
@@ -339,6 +358,7 @@ impl Default for MockControlState {
             has_isolation_field: true,
             freq_hz: 10_000_000,
             fail_next_test: None,
+            fail_off_count: 0,
             history: Vec::new(),
             hw: "MOCK".to_string(),
             fw: "0.2".to_string(),
@@ -388,6 +408,10 @@ impl ControlClient for MockControlClient {
 
     fn set_mode(&mut self, voltage: Voltage) -> Result<Voltage, ControlError> {
         let mut st = self.state.lock().expect("mock lock");
+        if voltage == Voltage::Off && st.fail_off_count > 0 {
+            st.fail_off_count -= 1;
+            return Err(ControlError::Device("MOCK_OFF_FAILED".to_string()));
+        }
         st.current_mode = voltage;
         st.test_hold = false;
         if voltage == Voltage::Off {

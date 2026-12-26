@@ -129,11 +129,27 @@ impl I18n {
     }
 
     pub fn fmt(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let mut out = self.t(key).to_string();
-        for (k, v) in args {
-            let needle = format!("{{{k}}}");
-            out = out.replace(&needle, v);
+        let template = self.t(key);
+        let mut out = String::with_capacity(template.len() + 32);
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let after = &rest[open + 1..];
+            if let Some(close) = after.find('}') {
+                let name = &after[..close];
+                if let Some((_, val)) = args.iter().find(|(k, _)| *k == name) {
+                    out.push_str(val);
+                    rest = &after[close + 1..];
+                } else {
+                    out.push('{');
+                    rest = after;
+                }
+            } else {
+                out.push_str(&rest[open..]);
+                return out;
+            }
         }
+        out.push_str(rest);
         out
     }
 
@@ -234,5 +250,18 @@ mod tests {
         assert!(i18n.set_language("en"));
         assert_eq!(i18n.t("actions.read"), "Read");
         assert!(!i18n.set_language("zz"));
+
+        // Single-pass fmt must not expand placeholders embedded inside argument values.
+        let nested = i18n.fmt(
+            "dialog.batch.body",
+            &[
+                ("chip", "W25Q128.V"),
+                ("size", "16 MB"),
+                ("voltage", "1.8 V"),
+                ("file", "dump_{size}.bin"),
+                ("file_size", "4 kB"),
+            ],
+        );
+        assert!(nested.contains("dump_{size}.bin"));
     }
 }

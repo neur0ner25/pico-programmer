@@ -111,6 +111,8 @@ chip_required = "Multiple chips matched. Please re-run with --chip <name>."
 allow_3v3_required = "No chip found at 1.8 V. Pass --allow-3v3 to allow probing at 3.3 V in non-interactive mode."
 file_missing = "File not found: {path}"
 erase_confirm_required = "Pass --yes to confirm erasing in non-interactive mode."
+device_changed = "Programmer changed or disconnected (expected '{expected}', got '{actual}'). Re-run Detect."
+invalid_custom_path = "Custom binary path does not exist or is not a file: {path}"
 
 [cli]
 found_devices = "Detected programmers:"
@@ -196,6 +198,7 @@ install_win_note = "Note: upstream flashprog does not publish official standalon
 checksums_header = "Checksums:"
 partial_note = "Partial file ({file_size} / {chip_size} B) will be 0xFF-padded temporarily."
 no_backup_note = "No backup is created during Batch."
+hashing_file = "Computing checksums..."
 
 [tooltip]
 device = "Select a connected pico-serprog USB programmer or the built-in Dummy simulator."

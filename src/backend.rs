@@ -100,6 +100,9 @@ pub struct CommandOutput {
     pub success: bool,
     pub lines: Vec<String>,
     pub cancelled: bool,
+    pub power_rejected: bool,
+    pub verify_failed: bool,
+    pub verify_detail: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -257,7 +260,7 @@ pub fn detect_linux_install_hint() -> Option<InstallHint> {
     }
 
     let candidates: &[(&str, &[&str])] = &[
-        ("pacman", &["pacman", "-S", "--needed", "flashprog"]),
+        ("pacman", &["pacman", "-S", "--needed", "--noconfirm", "flashprog"]),
         ("apt", &["apt", "install", "-y", "flashprog"]),
         ("dnf", &["dnf", "install", "-y", "flashprog"]),
         ("zypper", &["zypper", "install", "-y", "flashprog"]),
@@ -732,12 +735,45 @@ pub fn sanitize_backend_line(line: &str) -> String {
     out.trim().to_string()
 }
 
+/// Returns `true` if a single backend output line indicates `S_NAK` rejection (typically `MODE=OFF`).
+pub fn is_power_rejected_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    (low.contains("command failed") && low.contains("nak"))
+        || low.contains("received nak")
+        || low.contains("s_cmd_s_pin_state")
+        || low.contains("programmer rejected")
+}
+
+/// Returns `true` if a single backend output line indicates a flash verify data mismatch.
+pub fn is_verify_mismatch_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    (low.contains("failed at 0x") && low.contains("expected="))
+        || low.contains("failed byte count")
+        || low.contains("contents differ")
+        || low.contains("verify failed")
+}
+
 /// Runs `program` with `args`, splitting merged stdout/stderr on both `\n` and `\r`.
-/// Sets kill-on-cancel when `cancel` becomes `true`.
+/// Retains all lines in memory (suitable for short commands like probe / `--flash-size`).
 pub fn run_streaming<F>(
     program: &Path,
     args: &[String],
     cancel: Arc<AtomicBool>,
+    on_line: F,
+) -> Result<CommandOutput, BackendError>
+where
+    F: FnMut(&str),
+{
+    run_streaming_bounded(program, args, cancel, None, on_line)
+}
+
+/// Like [`run_streaming`], but optionally keeps only the last `max_lines` sanitized lines
+/// while still tracking `power_rejected` and `verify_failed` across every emitted line.
+pub fn run_streaming_bounded<F>(
+    program: &Path,
+    args: &[String],
+    cancel: Arc<AtomicBool>,
+    max_lines: Option<usize>,
     mut on_line: F,
 ) -> Result<CommandOutput, BackendError>
 where
@@ -767,6 +803,9 @@ where
 
     let mut lines = Vec::new();
     let mut cancelled = false;
+    let mut power_rejected = false;
+    let mut verify_failed = false;
+    let mut verify_detail: Option<String> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) && !cancelled {
@@ -777,8 +816,25 @@ where
             Ok(Ok(line)) => {
                 let clean = sanitize_backend_line(&line);
                 if !clean.is_empty() {
+                    if is_power_rejected_line(&clean) {
+                        power_rejected = true;
+                    }
+                    if is_verify_mismatch_line(&clean) {
+                        verify_failed = true;
+                        verify_detail = Some(clean.clone());
+                    }
                     on_line(&clean);
-                    lines.push(clean);
+                    if let Some(limit) = max_lines {
+                        if limit > 0 {
+                            if lines.len() >= limit {
+                                let drop_n = lines.len() + 1 - limit;
+                                lines.drain(0..drop_n);
+                            }
+                            lines.push(clean);
+                        }
+                    } else {
+                        lines.push(clean);
+                    }
                 }
             }
             Ok(Err(source)) => {
@@ -804,6 +860,9 @@ where
         success: !cancelled && status.success(),
         lines,
         cancelled,
+        power_rejected,
+        verify_failed,
+        verify_detail,
     })
 }
 

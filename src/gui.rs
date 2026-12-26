@@ -10,8 +10,8 @@ use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontF
 use crate::backend::{
     BackendBinary, BackendResolution, CMD_ARCH_FLASHPROG, CMD_ARCH_FLASHROM, CMD_DEB_FLASHPROG,
     CMD_DEB_FLASHROM, CMD_MSYS2_FLASHROM, ChipInfo, FLASHPROG_GITHUB_URL, FLASHPROG_URL,
-    FLASHROM_WIN_RELEASES_URL, MSYS2_URL, ProgressEvent, Stage, detect_linux_install_hint,
-    resolve_backend,
+    FLASHROM_WIN_RELEASES_URL, InstallHint, MSYS2_URL, ProgressEvent, Stage,
+    detect_linux_install_hint, resolve_backend,
 };
 use crate::config::{BackendKind, Config};
 use crate::control::{
@@ -55,6 +55,7 @@ enum WorkerEvent {
 struct OpError {
     message: String,
     power_rejected: bool,
+    verify_mismatch: bool,
 }
 
 impl OpError {
@@ -63,10 +64,22 @@ impl OpError {
             SessionError::PowerRejected => Self {
                 message: i18n.t("errors.power_rejected").to_string(),
                 power_rejected: true,
+                verify_mismatch: false,
+            },
+            SessionError::VerifyMismatch { detail, .. } => Self {
+                message: detail.unwrap_or_else(|| i18n.t("result.verify_mismatch_title").to_string()),
+                power_rejected: false,
+                verify_mismatch: true,
+            },
+            SessionError::SafeOffFailed(msg) => Self {
+                message: format!("{}\n({msg})", i18n.t("errors.safe_off_warning")),
+                power_rejected: false,
+                verify_mismatch: false,
             },
             SessionError::EmptyFile => Self {
                 message: i18n.t("errors.empty_file").to_string(),
                 power_rejected: false,
+                verify_mismatch: false,
             },
             SessionError::FileTooLarge {
                 file_size,
@@ -80,14 +93,17 @@ impl OpError {
                     ],
                 ),
                 power_rejected: false,
+                verify_mismatch: false,
             },
             SessionError::Control(ControlError::PowerOnAborted) => Self {
                 message: i18n.t("errors.power_on_aborted").to_string(),
                 power_rejected: false,
+                verify_mismatch: false,
             },
             other => Self {
                 message: other.to_string(),
                 power_rejected: false,
+                verify_mismatch: false,
             },
         }
     }
@@ -96,6 +112,7 @@ impl OpError {
         Self {
             message: msg,
             power_rejected: false,
+            verify_mismatch: false,
         }
     }
 }
@@ -189,6 +206,8 @@ struct PicoProgrammerApp {
     config: Config,
     i18n: I18n,
     session_use_flashrom: bool,
+    cached_backend: BackendResolution,
+    cached_install_hint: Option<InstallHint>,
 
     devices: Vec<DevicePorts>,
     selected_device_idx: usize,
@@ -201,6 +220,8 @@ struct PicoProgrammerApp {
     selected_chip: Option<SelectedChip>,
     selected_file: Option<PathBuf>,
     file_checksums: Option<FileChecksums>,
+    file_hash_gen: u64,
+    file_hash_rx: Option<Receiver<(u64, Result<FileChecksums, String>)>>,
     dump_checksums: Option<FileChecksums>,
     verify_after_write: bool,
     copied_tag: Option<(String, std::time::Instant)>,
@@ -218,6 +239,9 @@ struct PicoProgrammerApp {
     show_settings: bool,
     custom_fp_input: String,
     custom_fr_input: String,
+    settings_probe_speed: String,
+    settings_suppress_prompt: bool,
+    settings_error: Option<String>,
 
     test_board_disconnected: bool,
     test_active: Option<(Voltage, std::time::Instant)>,
@@ -244,10 +268,17 @@ impl PicoProgrammerApp {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
 
+        let cached_backend = resolve_backend(&config, false);
+        let cached_install_hint = detect_linux_install_hint();
+        let settings_probe_speed = config.probe_speed.clone();
+        let settings_suppress_prompt = config.suppress_flashprog_prompt;
+
         let mut app = Self {
             config,
             i18n,
             session_use_flashrom: false,
+            cached_backend,
+            cached_install_hint,
             devices: Vec::new(),
             selected_device_idx: 0,
             device_ping: None,
@@ -258,6 +289,8 @@ impl PicoProgrammerApp {
             selected_chip: None,
             selected_file: None,
             file_checksums: None,
+            file_hash_gen: 0,
+            file_hash_rx: None,
             dump_checksums: None,
             verify_after_write: true,
             copied_tag: None,
@@ -272,6 +305,9 @@ impl PicoProgrammerApp {
             show_settings: false,
             custom_fp_input,
             custom_fr_input,
+            settings_probe_speed,
+            settings_suppress_prompt,
+            settings_error: None,
             test_board_disconnected: false,
             test_active: None,
             chip_file_row_key: 0,
@@ -377,9 +413,33 @@ impl PicoProgrammerApp {
             .map(ProgrammerTarget::Hardware)
     }
 
+    fn refresh_backend_cache(&mut self) {
+        self.cached_backend = resolve_backend(&self.config, self.session_use_flashrom);
+    }
+
+    fn open_settings(&mut self) {
+        self.settings_probe_speed = self.config.probe_speed.clone();
+        self.settings_suppress_prompt = self.config.suppress_flashprog_prompt;
+        self.custom_fp_input = self
+            .config
+            .custom_flashprog_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.custom_fr_input = self
+            .config
+            .custom_flashrom_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.settings_error = None;
+        self.show_settings = true;
+    }
+
     fn check_backend_on_startup(&mut self) {
+        self.refresh_backend_cache();
         if let BackendResolution::PromptInstallFlashprog { flashrom_available } =
-            resolve_backend(&self.config, self.session_use_flashrom)
+            self.cached_backend.clone()
         {
             self.modal = Some(ModalState::MissingFlashprog {
                 flashrom_available,
@@ -389,7 +449,8 @@ impl PicoProgrammerApp {
     }
 
     fn ensure_backend(&mut self, pending_action: PendingAction) -> Option<BackendBinary> {
-        match resolve_backend(&self.config, self.session_use_flashrom) {
+        self.refresh_backend_cache();
+        match self.cached_backend.clone() {
             BackendResolution::Ready {
                 binary,
                 is_fallback,
@@ -426,23 +487,65 @@ impl PicoProgrammerApp {
         }
     }
 
+    fn ensure_selected_chip_matches_target(&mut self) -> Option<(SelectedChip, ProgrammerTarget)> {
+        let selected = self.selected_chip.clone()?;
+        let target = self.current_target()?;
+        if selected.device_serial != target.serial() {
+            let msg = self.i18n.fmt(
+                "errors.device_changed",
+                &[
+                    ("expected", &selected.device_serial),
+                    ("actual", target.serial()),
+                ],
+            );
+            self.reset_selected_chip();
+            self.status = TaskStatus::Error {
+                badge_key: "result.badge_error",
+                summary: msg.clone(),
+            };
+            self.push_log(msg.clone());
+            self.modal = Some(ModalState::Error {
+                title_key: "status.error",
+                message: msg,
+            });
+            return None;
+        }
+        Some((selected, target))
+    }
+
     fn reset_selected_chip(&mut self) {
         self.selected_chip = None;
         self.dump_checksums = None;
         self.recompute_file_checksums();
     }
 
-    fn set_selected_file(&mut self, path: Option<PathBuf>) {
-        self.selected_file = path;
-        self.recompute_file_checksums();
+    fn set_selected_file(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        self.file_hash_gen = self.file_hash_gen.wrapping_add(1);
+        let hash_gen = self.file_hash_gen;
+        self.selected_file = path.clone();
+        self.file_checksums = None;
+        self.file_hash_rx = None;
+
+        let Some(path) = path else {
+            return;
+        };
+        let chip_size = self.selected_chip.as_ref().and_then(|c| c.info.size_bytes);
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        thread::spawn(move || {
+            let res = compute_checksums(&path, chip_size).map_err(|e| e.to_string());
+            let _ = tx.send((hash_gen, res));
+            ctx_bg.request_repaint();
+        });
+        self.file_hash_rx = Some(rx);
     }
 
+    /// Updates full-chip `0xFF`-padded Dediprog checksums in O(1) without re-reading disk.
     fn recompute_file_checksums(&mut self) {
         let chip_size = self.selected_chip.as_ref().and_then(|c| c.info.size_bytes);
-        self.file_checksums = self
-            .selected_file
-            .as_deref()
-            .and_then(|p| compute_checksums(p, chip_size).ok());
+        if let Some(cs) = &self.file_checksums {
+            self.file_checksums = Some(cs.with_chip_size(chip_size));
+        }
     }
 
     fn validate_file_for_chip(&mut self, path: &PathBuf) -> Option<u64> {
@@ -474,7 +577,7 @@ impl PicoProgrammerApp {
         Some(file_size)
     }
 
-    fn pick_or_get_selected_file(&mut self) -> Option<PathBuf> {
+    fn pick_or_get_selected_file(&mut self, ctx: &egui::Context) -> Option<PathBuf> {
         if let Some(p) = &self.selected_file
             && p.is_file()
         {
@@ -483,7 +586,7 @@ impl PicoProgrammerApp {
         let picked = rfd::FileDialog::new()
             .add_filter("Binary", &["bin", "rom"])
             .pick_file()?;
-        self.set_selected_file(Some(picked.clone()));
+        self.set_selected_file(ctx, Some(picked.clone()));
         Some(picked)
     }
 
@@ -511,6 +614,7 @@ impl PicoProgrammerApp {
             return;
         };
 
+        self.test_active = None;
         self.reset_selected_chip();
         self.active_voltage = Voltage::V18;
         self.status = TaskStatus::Running {
@@ -562,6 +666,7 @@ impl PicoProgrammerApp {
             return;
         };
 
+        self.test_active = None;
         self.active_voltage = Voltage::V33;
         self.status = TaskStatus::Running {
             label_key: "status.detecting_3v3",
@@ -609,6 +714,7 @@ impl PicoProgrammerApp {
             return;
         };
 
+        self.test_active = None;
         self.active_voltage = selected.voltage;
         self.status = TaskStatus::Running {
             label_key: "gui.querying_size",
@@ -649,14 +755,14 @@ impl PicoProgrammerApp {
     }
 
     fn start_read(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let (Some(selected), Some(target)) = (self.selected_chip.clone(), self.current_target())
-        else {
+        let Some((selected, target)) = self.ensure_selected_chip_matches_target() else {
             return;
         };
         let Some(backend) = self.ensure_backend(PendingAction::None) else {
             return;
         };
 
+        self.test_active = None;
         self.active_voltage = selected.voltage;
         self.dump_checksums = None;
         self.active_op = Some(OpContext {
@@ -713,14 +819,14 @@ impl PicoProgrammerApp {
     }
 
     fn start_prog(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let (Some(selected), Some(target)) = (self.selected_chip.clone(), self.current_target())
-        else {
+        let Some((selected, target)) = self.ensure_selected_chip_matches_target() else {
             return;
         };
         let Some(backend) = self.ensure_backend(PendingAction::None) else {
             return;
         };
 
+        self.test_active = None;
         let fsize = std::fs::metadata(&path).ok().map(|m| m.len());
         self.active_voltage = selected.voltage;
         self.active_op = Some(OpContext {
@@ -778,14 +884,14 @@ impl PicoProgrammerApp {
     }
 
     fn start_verify(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let (Some(selected), Some(target)) = (self.selected_chip.clone(), self.current_target())
-        else {
+        let Some((selected, target)) = self.ensure_selected_chip_matches_target() else {
             return;
         };
         let Some(backend) = self.ensure_backend(PendingAction::None) else {
             return;
         };
 
+        self.test_active = None;
         let fsize = std::fs::metadata(&path).ok().map(|m| m.len());
         self.active_voltage = selected.voltage;
         self.active_op = Some(OpContext {
@@ -841,14 +947,14 @@ impl PicoProgrammerApp {
     }
 
     fn start_batch(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let (Some(selected), Some(target)) = (self.selected_chip.clone(), self.current_target())
-        else {
+        let Some((selected, target)) = self.ensure_selected_chip_matches_target() else {
             return;
         };
         let Some(backend) = self.ensure_backend(PendingAction::None) else {
             return;
         };
 
+        self.test_active = None;
         let fsize = std::fs::metadata(&path).ok().map(|m| m.len());
         self.active_voltage = selected.voltage;
         self.dump_checksums = None;
@@ -905,14 +1011,14 @@ impl PicoProgrammerApp {
     }
 
     fn start_erase(&mut self, ctx: &egui::Context) {
-        let (Some(selected), Some(target)) = (self.selected_chip.clone(), self.current_target())
-        else {
+        let Some((selected, target)) = self.ensure_selected_chip_matches_target() else {
             return;
         };
         let Some(backend) = self.ensure_backend(PendingAction::None) else {
             return;
         };
 
+        self.test_active = None;
         self.active_voltage = selected.voltage;
         self.dump_checksums = None;
         self.active_op = Some(OpContext {
@@ -1078,7 +1184,7 @@ impl PicoProgrammerApp {
     }
 
     fn launch_linux_install(&mut self, ctx: &egui::Context) {
-        let Some(hint) = detect_linux_install_hint() else {
+        let Some(hint) = self.cached_install_hint.clone() else {
             self.push_log(self.i18n.t("gui.install_no_pm").to_string());
             return;
         };
@@ -1110,8 +1216,30 @@ impl PicoProgrammerApp {
     }
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
-        // Keep the 30 s multimeter test countdown live and auto-reset UI state when it expires.
-        if let Some((_, started)) = self.test_active {
+        // Poll background file checksum computation without blocking the UI thread.
+        if let Some(rx) = &self.file_hash_rx
+            && let Ok((hash_gen, res)) = rx.try_recv()
+        {
+            self.file_hash_rx = None;
+            if hash_gen == self.file_hash_gen {
+                match res {
+                    Ok(cs) => {
+                        let chip_size = self.selected_chip.as_ref().and_then(|c| c.info.size_bytes);
+                        self.file_checksums = Some(cs.with_chip_size(chip_size));
+                    }
+                    Err(e) => {
+                        self.file_checksums = None;
+                        self.push_log(format!("checksum error: {e}"));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // Keep the 30 s multimeter test countdown live only when no operation is active.
+        if !self.is_busy()
+            && let Some((_, started)) = self.test_active
+        {
             if started.elapsed().as_secs() >= TEST_HOLD_TIMEOUT_SECS {
                 self.test_active = None;
                 self.active_voltage = Voltage::Off;
@@ -1219,12 +1347,56 @@ impl PicoProgrammerApp {
                     if self.has_isolation {
                         self.last_isol = Some(false);
                     }
-                    self.status = TaskStatus::Idle;
-                    if let Ok(Some(bytes)) = res
-                        && let Some(chip) = &mut self.selected_chip
-                    {
-                        chip.info.size_bytes = Some(bytes);
-                        self.recompute_file_checksums();
+                    match res {
+                        Ok(Some(bytes)) => {
+                            if let Some(chip) = &mut self.selected_chip {
+                                chip.info.size_bytes = Some(bytes);
+                                let chip_name = chip.info.name.clone();
+                                let voltage_lbl = self.i18n.t(chip.voltage.label_key()).to_owned();
+                                self.status = TaskStatus::Done {
+                                    badge_key: "result.badge_detect_ok",
+                                    summary: self.i18n.fmt(
+                                        "result.detect_ok",
+                                        &[
+                                            ("chip", &chip_name),
+                                            ("size", &format_size(Some(bytes))),
+                                            ("voltage", &voltage_lbl),
+                                        ],
+                                    ),
+                                };
+                            } else {
+                                self.status = TaskStatus::Idle;
+                            }
+                            self.recompute_file_checksums();
+                        }
+                        Ok(None) => {
+                            let msg = self.i18n.t("errors.invalid_size").to_string();
+                            self.reset_selected_chip();
+                            self.status = TaskStatus::Error {
+                                badge_key: "result.badge_detect_fail",
+                                summary: msg.clone(),
+                            };
+                            self.push_log(msg.clone());
+                            self.modal = Some(ModalState::Error {
+                                title_key: "status.error",
+                                message: msg,
+                            });
+                        }
+                        Err(err) => {
+                            self.reset_selected_chip();
+                            self.status = TaskStatus::Error {
+                                badge_key: "result.badge_detect_fail",
+                                summary: self.i18n.fmt(
+                                    "result.failed",
+                                    &[("op", "Size"), ("msg", &err.message)],
+                                ),
+                            };
+                            self.push_log(err.message.clone());
+                            self.modal = Some(ModalState::Error {
+                                title_key: "status.error",
+                                message: err.message,
+                            });
+                        }
                     }
                 }
                 WorkerEvent::OpDone { op, result } => {
@@ -1297,31 +1469,30 @@ impl PicoProgrammerApp {
                             if err.power_rejected {
                                 self.reset_selected_chip();
                             }
-                            let (badge_key, title_key, summary) = if op == OpKind::Verify
-                                && !err.power_rejected
-                            {
-                                let msg = format_verify_mismatch(&self.i18n, op_ctx.as_ref());
-                                (
-                                    "result.badge_verify_fail",
-                                    "result.verify_mismatch_title",
-                                    msg,
-                                )
-                            } else {
-                                (
-                                    "result.badge_error",
-                                    "status.error",
-                                    self.i18n.fmt(
-                                        "result.failed",
-                                        &[("op", op_name), ("msg", &err.message)],
-                                    ),
-                                )
-                            };
+                            let (badge_key, title_key, summary) =
+                                if op == OpKind::Verify && err.verify_mismatch {
+                                    let msg = format_verify_mismatch(&self.i18n, op_ctx.as_ref());
+                                    (
+                                        "result.badge_verify_fail",
+                                        "result.verify_mismatch_title",
+                                        msg,
+                                    )
+                                } else {
+                                    (
+                                        "result.badge_error",
+                                        "status.error",
+                                        self.i18n.fmt(
+                                            "result.failed",
+                                            &[("op", op_name), ("msg", &err.message)],
+                                        ),
+                                    )
+                                };
                             self.status = TaskStatus::Error {
                                 badge_key,
                                 summary: summary.clone(),
                             };
                             self.push_log(summary.clone());
-                            let modal_msg = if op == OpKind::Verify && !err.power_rejected {
+                            let modal_msg = if op == OpKind::Verify && err.verify_mismatch {
                                 format!("{summary}\n\n{}", err.message)
                             } else {
                                 err.message
@@ -1337,9 +1508,8 @@ impl PicoProgrammerApp {
                     finished = true;
                     self.push_log(msg);
                     self.status = TaskStatus::Idle;
-                    if let BackendResolution::Ready { .. } =
-                        resolve_backend(&self.config, self.session_use_flashrom)
-                    {
+                    self.refresh_backend_cache();
+                    if let BackendResolution::Ready { .. } = &self.cached_backend {
                         self.modal = None;
                     }
                 }
@@ -1475,8 +1645,7 @@ impl PicoProgrammerApp {
             let combo_w = snug_combo_width(ui, &selected_label, 130.0, dev_max_w);
             let g0_w = combo_w + inner_gap + refresh_w;
 
-            let active_res = resolve_backend(&self.config, self.session_use_flashrom);
-            let backend_text = match &active_res {
+            let backend_text = match &self.cached_backend {
                 BackendResolution::Ready {
                     binary,
                     is_fallback,
@@ -1719,7 +1888,7 @@ impl PicoProgrammerApp {
                                     .on_hover_text(self.i18n.t("tooltip.settings"))
                                     .clicked()
                                 {
-                                    self.show_settings = true;
+                                    self.open_settings();
                                 }
                             }
                         }
@@ -1967,7 +2136,8 @@ impl PicoProgrammerApp {
                         .add_filter("Binary", &["bin", "rom"])
                         .pick_file()
                 {
-                    self.set_selected_file(Some(p));
+                    let ctx = ui.ctx().clone();
+                    self.set_selected_file(&ctx, Some(p));
                 }
                 if ui
                     .add_enabled(
@@ -1977,7 +2147,8 @@ impl PicoProgrammerApp {
                     .on_hover_text(self.i18n.t("tooltip.clear_file"))
                     .clicked()
                 {
-                    self.set_selected_file(None);
+                    let ctx = ui.ctx().clone();
+                    self.set_selected_file(&ctx, None);
                 }
 
                 let name_resp = ui.add(
@@ -2007,7 +2178,14 @@ impl PicoProgrammerApp {
                 .on_hover_text(fp);
             }
 
-            if let Some(cs) = self.file_checksums.clone() {
+            if self.file_hash_rx.is_some() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(self.i18n.t("gui.hashing_file"))
+                        .size(11.0)
+                        .color(Color32::from_rgb(155, 175, 205)),
+                );
+            } else if let Some(cs) = self.file_checksums.clone() {
                 ui.add_space(3.0);
                 ui.separator();
                 self.draw_checksum_block(ui, "gui.checksum_file", "file", &cs);
@@ -2157,7 +2335,7 @@ impl PicoProgrammerApp {
                     .on_hover_text(app.i18n.t("tooltip.prog"))
                     .on_disabled_hover_text(&locked_tip)
                     .clicked()
-                    && let Some(path) = app.pick_or_get_selected_file()
+                    && let Some(path) = app.pick_or_get_selected_file(ctx)
                     && app.validate_file_for_chip(&path).is_some()
                 {
                     app.start_prog(ctx, path);
@@ -2172,7 +2350,7 @@ impl PicoProgrammerApp {
                     .on_hover_text(app.i18n.t("tooltip.verify"))
                     .on_disabled_hover_text(&locked_tip)
                     .clicked()
-                    && let Some(path) = app.pick_or_get_selected_file()
+                    && let Some(path) = app.pick_or_get_selected_file(ctx)
                     && app.validate_file_for_chip(&path).is_some()
                 {
                     app.start_verify(ctx, path);
@@ -2200,7 +2378,7 @@ impl PicoProgrammerApp {
                     .on_disabled_hover_text(&locked_tip)
                     .on_hover_text(app.i18n.t("tooltip.batch"))
                     .clicked()
-                    && let Some(path) = app.pick_or_get_selected_file()
+                    && let Some(path) = app.pick_or_get_selected_file(ctx)
                     && let Some(file_size) = app.validate_file_for_chip(&path)
                 {
                     app.modal = Some(ModalState::ConfirmBatch { path, file_size });
@@ -2527,11 +2705,11 @@ impl PicoProgrammerApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(self.i18n.t("gui.probe_speed"));
                             egui::ComboBox::from_id_salt("probe_speed_combo")
-                                .selected_text(format!("{}Hz", self.config.probe_speed))
+                                .selected_text(format!("{}Hz", self.settings_probe_speed))
                                 .show_ui(ui, |ui| {
                                     for &s in PROBE_SPI_SPEEDS {
                                         ui.selectable_value(
-                                            &mut self.config.probe_speed,
+                                            &mut self.settings_probe_speed,
                                             s.to_string(),
                                             format!("{s}Hz"),
                                         );
@@ -2541,7 +2719,7 @@ impl PicoProgrammerApp {
 
                         ui.add_space(6.0);
                         ui.checkbox(
-                            &mut self.config.suppress_flashprog_prompt,
+                            &mut self.settings_suppress_prompt,
                             self.i18n.t("gui.suppress_prompt"),
                         );
 
@@ -2715,19 +2893,55 @@ impl PicoProgrammerApp {
                             );
                         }
 
+                        if let Some(err) = &self.settings_error {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(err).size(11.5).color(COLOR_DANGER))
+                                    .wrap(),
+                            );
+                        }
+
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             if ui.button(self.i18n.t("gui.save_settings")).clicked() {
-                                self.config.custom_flashprog_path =
-                                    (!self.custom_fp_input.trim().is_empty())
-                                        .then(|| PathBuf::from(self.custom_fp_input.trim()));
-                                self.config.custom_flashrom_path =
-                                    (!self.custom_fr_input.trim().is_empty())
-                                        .then(|| PathBuf::from(self.custom_fr_input.trim()));
-                                self.save_config();
-                                self.show_settings = false;
+                                let fp_trim = self.custom_fp_input.trim();
+                                let fr_trim = self.custom_fr_input.trim();
+                                let fp_path = (!fp_trim.is_empty()).then(|| PathBuf::from(fp_trim));
+                                let fr_path = (!fr_trim.is_empty()).then(|| PathBuf::from(fr_trim));
+                                if let Some(p) = &fp_path
+                                    && !p.is_file()
+                                {
+                                    self.settings_error = Some(self.i18n.fmt(
+                                        "errors.invalid_custom_path",
+                                        &[("path", fp_trim)],
+                                    ));
+                                } else if let Some(p) = &fr_path
+                                    && !p.is_file()
+                                {
+                                    self.settings_error = Some(self.i18n.fmt(
+                                        "errors.invalid_custom_path",
+                                        &[("path", fr_trim)],
+                                    ));
+                                } else {
+                                    self.settings_error = None;
+                                    self.config.probe_speed = self.settings_probe_speed.clone();
+                                    self.config.suppress_flashprog_prompt =
+                                        self.settings_suppress_prompt;
+                                    self.config.custom_flashprog_path = fp_path;
+                                    self.config.custom_flashrom_path = fr_path;
+                                    self.save_config();
+                                    self.refresh_backend_cache();
+                                    if self.test_active.is_some() {
+                                        self.stop_test_mode();
+                                    }
+                                    self.show_settings = false;
+                                }
                             }
                             if ui.button(self.i18n.t("app.close")).clicked() {
+                                self.settings_error = None;
+                                if self.test_active.is_some() {
+                                    self.stop_test_mode();
+                                }
                                 self.show_settings = false;
                             }
                         });
@@ -2735,6 +2949,10 @@ impl PicoProgrammerApp {
             });
 
         if !open {
+            self.settings_error = None;
+            if self.test_active.is_some() {
+                self.stop_test_mode();
+            }
             self.show_settings = false;
         }
     }
@@ -2951,7 +3169,7 @@ impl PicoProgrammerApp {
                         };
                         ui.add(egui::Label::new(body).wrap());
 
-                        if let Some(hint) = detect_linux_install_hint() {
+                        if let Some(hint) = &self.cached_install_hint {
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.add(
@@ -2966,7 +3184,7 @@ impl PicoProgrammerApp {
                                     .small_button(self.i18n.t("dialog.missing_flashprog.copy_command"))
                                     .clicked()
                                 {
-                                    ctx.copy_text(hint.command_display);
+                                    ctx.copy_text(hint.command_display.clone());
                                 }
                             });
                         } else if cfg!(windows) {
@@ -3006,6 +3224,7 @@ impl PicoProgrammerApp {
                             {
                                 self.config.suppress_flashprog_prompt = true;
                                 self.save_config();
+                                self.refresh_backend_cache();
                                 next_modal = None;
                                 if has_fr && matches!(pending_action, PendingAction::Detect) {
                                     action_retry_detect = true;
@@ -3022,6 +3241,7 @@ impl PicoProgrammerApp {
                                 .clicked()
                             {
                                 self.session_use_flashrom = true;
+                                self.refresh_backend_cache();
                                 next_modal = None;
                                 if matches!(pending_action, PendingAction::Detect) {
                                     action_retry_detect = true;
@@ -3037,6 +3257,7 @@ impl PicoProgrammerApp {
                                 self.custom_fp_input = s;
                                 self.config.custom_flashprog_path = Some(p);
                                 self.save_config();
+                                self.refresh_backend_cache();
                                 next_modal = None;
                             }
                         });

@@ -10,7 +10,7 @@ use pico_programmer::backend::{
 use pico_programmer::config::{BackendKind, Config};
 use pico_programmer::control::{MockControlClient, Voltage};
 use pico_programmer::session::{
-    MockMode, ProgrammerTarget, SelectedChip, batch_flash, prog_flash, verify_flash,
+    MockMode, ProgrammerTarget, SelectedChip, SessionError, batch_flash, prog_flash, verify_flash,
 };
 
 fn run_dummy_roundtrip(kind: BackendKind) {
@@ -238,6 +238,11 @@ fn run_partial_and_batch_roundtrip(kind: BackendKind) {
         log_lines.iter().all(|l| !l.contains("exceeds total value")),
         "{kind:?}: noisy flashrom resize spam should be filtered"
     );
+    assert_eq!(
+        log_lines.iter().filter(|l| l.starts_with("$ ")).count(),
+        1,
+        "{kind:?}: Batch must run as a single backend invocation to hold VCC_SW/SPI_PROG# continuously"
+    );
     let chip_after_batch = fs::read(&backing).expect("read chip after batch");
     assert_eq!(
         &chip_after_batch[..unaligned_data.len()],
@@ -246,6 +251,25 @@ fn run_partial_and_batch_roundtrip(kind: BackendKind) {
     assert!(
         chip_after_batch[unaligned_data.len()..].iter().all(|&b| b == 0xFF),
         "{kind:?}: entire tail after Batch erase must be 0xFF"
+    );
+    assert_eq!(ctrl.snapshot().current_mode, Voltage::Off);
+
+    // 3. Verify mismatch must return VerifyMismatch (not generic CommandFailed)
+    let mismatch_err = verify_flash(
+        &bin,
+        &target,
+        &mut ctrl,
+        &selected,
+        &aligned_file,
+        "4M",
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+        |_| {},
+    )
+    .expect_err("expected VerifyMismatch");
+    assert!(
+        matches!(mismatch_err, SessionError::VerifyMismatch { .. }),
+        "{kind:?}: expected VerifyMismatch, got {mismatch_err:?}"
     );
     assert_eq!(ctrl.snapshot().current_mode, Voltage::Off);
 
