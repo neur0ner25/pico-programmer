@@ -28,15 +28,21 @@ use crate::session::{
 };
 
 const FONT_SANS: &[u8] = include_bytes!("../assets/font-sans.ttf");
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon-64x64.rgba");
 
-// Hardware-matching status colors (mirrors the RP2040-Zero WS2812 LED).
-const COLOR_OFF: Color32 = Color32::from_rgb(125, 133, 144);
+// Hardware-matching status colors (mirrors the RP2040-Zero WS2812 LED)
+// plus warm charcoal + copper palette sampled from `RP2040_Case` v2 lid.
+const COLOR_PANEL_BG: Color32 = Color32::from_rgb(24, 24, 27);
+const COLOR_CARD_BG: Color32 = Color32::from_rgb(36, 33, 31);
+const COLOR_CARD_BORDER: Color32 = Color32::from_rgb(68, 59, 52);
+const COLOR_COPPER: Color32 = Color32::from_rgb(232, 121, 18);
+const COLOR_LED_IDLE: Color32 = Color32::from_rgb(173, 210, 206);
+const COLOR_MUTED_BTN: Color32 = Color32::from_rgb(44, 41, 39);
+const COLOR_OFF: Color32 = Color32::from_rgb(138, 134, 130);
 const COLOR_1V8: Color32 = Color32::from_rgb(227, 179, 65);
 const COLOR_3V3: Color32 = Color32::from_rgb(88, 166, 255);
 const COLOR_DANGER: Color32 = Color32::from_rgb(220, 72, 68);
 const COLOR_OK: Color32 = Color32::from_rgb(63, 185, 80);
-const COLOR_CARD_BG: Color32 = Color32::from_rgb(28, 33, 42);
-const COLOR_CARD_BORDER: Color32 = Color32::from_rgb(52, 60, 74);
 
 enum WorkerEvent {
     Log(String),
@@ -187,9 +193,15 @@ enum TaskStatus {
 }
 
 pub fn run(initial_mock: Option<MockMode>) -> eframe::Result {
+    let icon = egui::IconData {
+        rgba: APP_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("pico-programmer")
+            .with_icon(icon)
             .with_inner_size([920.0, 490.0])
             .with_min_inner_size([920.0, 490.0]),
         ..Default::default()
@@ -1524,16 +1536,38 @@ impl PicoProgrammerApp {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        let led_color = match (self.active_voltage, &self.status) {
+            (Voltage::V18, _) => COLOR_1V8,
+            (Voltage::V33, _) => COLOR_3V3,
+            (_, TaskStatus::Error { .. }) => COLOR_DANGER,
+            (_, TaskStatus::Done { .. }) => COLOR_OK,
+            _ => COLOR_LED_IDLE,
+        };
+
+        // Pre-reserve header rect painter layers via Frame::show + foreground/background shapes.
+        let mut header_frame = card_frame();
+        header_frame.stroke = Stroke::new(1.0, blend_opaque(COLOR_CARD_BORDER, COLOR_COPPER, 0.35));
+
+        header_frame.show(ui, |ui| {
+            let full_w = ui.available_width();
+            ui.set_width(full_w);
             let avail_w = ui.available_width();
 
-            // Row 1: Measure title/subtitle and status pills so they align cleanly left/right
+            // Paint subtle copper v2 lid traces strictly behind Row 1/Row 2 content.
+            let card_inner_min = ui.cursor().min - Vec2::new(10.0, 7.0);
+            let approx_rect = egui::Rect::from_min_size(card_inner_min, Vec2::new(full_w + 20.0, 68.0));
+            draw_header_lid_accent(ui.painter(), approx_rect);
+
+            // Row 1: Measure emblem + title/subtitle and status pills so they align cleanly left/right
             // with zero right_to_left bugs and zero overlap in any language or window width.
             let title_text = self.i18n.t("app.title").to_owned();
             let subtitle_text = self.i18n.t("app.subtitle").to_owned();
-            let left_w =
-                measure_small_width(ui, &title_text, 17.0) + 8.0 + measure_small_width(ui, &subtitle_text, 11.0);
+            let emblem_w = 24.0;
+            let left_w = emblem_w
+                + 8.0
+                + measure_small_width(ui, &title_text, 17.0)
+                + 8.0
+                + measure_small_width(ui, &subtitle_text, 11.0);
 
             let (v_color, v_label) = voltage_badge(&self.i18n, self.active_voltage);
             let v_label = v_label.to_owned();
@@ -1570,24 +1604,26 @@ impl PicoProgrammerApp {
                     pill_badge(ui, *i_color, i_text, false).on_hover_text(&isol_tip);
                 }
                 if let Some(hw_fw) = &hw_fw_text {
-                    pill_badge(ui, Color32::from_rgb(99, 110, 123), hw_fw, false);
+                    pill_badge(ui, Color32::from_rgb(138, 128, 120), hw_fw, false);
                 }
             };
 
             if left_w + right_w + 16.0 <= avail_w {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
+                    draw_case_emblem(ui, led_color).on_hover_text(&v_tip);
+                    ui.add_space(8.0);
                     ui.label(
                         RichText::new(&title_text)
                             .size(17.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(Color32::from_rgb(245, 240, 234)),
                     );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(&subtitle_text)
                             .size(11.0)
-                            .color(Color32::from_rgb(155, 165, 180)),
+                            .color(Color32::from_rgb(176, 166, 156)),
                     );
                     let spacer = (avail_w - left_w - right_w).max(16.0);
                     ui.add_space(spacer);
@@ -1597,16 +1633,17 @@ impl PicoProgrammerApp {
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                    draw_case_emblem(ui, led_color).on_hover_text(&v_tip);
                     ui.label(
                         RichText::new(&title_text)
                             .size(17.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(Color32::from_rgb(245, 240, 234)),
                     );
                     ui.label(
                         RichText::new(&subtitle_text)
                             .size(11.0)
-                            .color(Color32::from_rgb(155, 165, 180)),
+                            .color(Color32::from_rgb(176, 166, 156)),
                     );
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -1616,7 +1653,14 @@ impl PicoProgrammerApp {
             }
 
             ui.add_space(2.0);
-            ui.separator();
+            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 3.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [
+                    egui::pos2(sep_rect.left(), sep_rect.center().y),
+                    egui::pos2(sep_rect.right(), sep_rect.center().y),
+                ],
+                Stroke::new(1.0, blend_opaque(COLOR_CARD_BORDER, COLOR_COPPER, 0.30)),
+            );
             ui.add_space(2.0);
 
             // Row 2: Measure every control group so ANY language packs cleanly into 1 row when it fits
@@ -1989,10 +2033,11 @@ impl PicoProgrammerApp {
                 ui.spacing_mut().item_spacing.y = 3.0;
 
             ui.horizontal_wrapped(|ui| {
+                draw_pin1_triangle(ui);
                 ui.label(
                     RichText::new(self.i18n.t("chip.label"))
                         .size(11.0)
-                        .color(Color32::from_rgb(155, 165, 180)),
+                        .color(Color32::from_rgb(176, 166, 156)),
                 );
                 if let Some(chip) = &self.selected_chip {
                     let (color, text) = voltage_badge(&self.i18n, chip.voltage);
@@ -2369,7 +2414,7 @@ impl PicoProgrammerApp {
                 .fill(if !busy && has_chip {
                     Color32::from_rgb(44, 102, 170)
                 } else {
-                    Color32::from_rgb(38, 43, 53)
+                    COLOR_MUTED_BTN
                 })
                 .min_size(btn_size);
 
@@ -2416,7 +2461,7 @@ impl PicoProgrammerApp {
                 .fill(if busy {
                     COLOR_DANGER
                 } else {
-                    Color32::from_rgb(38, 43, 53)
+                    COLOR_MUTED_BTN
                 })
                 .min_size(btn_size);
 
@@ -2452,7 +2497,7 @@ impl PicoProgrammerApp {
                     .fill(if !busy && has_device {
                         Color32::from_rgb(36, 98, 72)
                     } else {
-                        Color32::from_rgb(38, 43, 53)
+                        COLOR_MUTED_BTN
                     })
                     .min_size(Vec2::new(btn_w, row_h));
 
@@ -2488,7 +2533,7 @@ impl PicoProgrammerApp {
                     .fill(if !busy && has_device {
                         Color32::from_rgb(36, 98, 72)
                     } else {
-                        Color32::from_rgb(38, 43, 53)
+                        COLOR_MUTED_BTN
                     })
                     .min_size(Vec2::new(detect_w, 30.0));
 
@@ -2652,7 +2697,7 @@ impl PicoProgrammerApp {
             let log_h = ui.available_height().max(96.0);
             let inner_h = (log_h - 14.0).max(80.0);
             egui::Frame::new()
-                .fill(Color32::from_rgb(18, 21, 27))
+                .fill(Color32::from_rgb(20, 19, 19))
                 .stroke(Stroke::new(1.0, COLOR_CARD_BORDER))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(6.0)
@@ -3764,12 +3809,111 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn draw_case_emblem(ui: &mut egui::Ui, led_color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let c = rect.center();
+        // Rounded dark lid tile with subtle copper bezel.
+        p.rect(
+            rect,
+            CornerRadius::same(5),
+            Color32::from_rgb(40, 36, 33),
+            Stroke::new(1.3, COLOR_COPPER),
+            egui::StrokeKind::Inside,
+        );
+        // Radiating copper trace stubs mimicking the v2 lid around the QFN chip.
+        let stub = Stroke::new(1.2, COLOR_COPPER);
+        for d in [-3.5_f32, 0.0, 3.5] {
+            p.line_segment([egui::pos2(c.x + d, c.y - 6.0), egui::pos2(c.x + d, rect.top() + 2.0)], stub);
+            p.line_segment([egui::pos2(c.x + d, c.y + 6.0), egui::pos2(c.x + d, rect.bottom() - 2.0)], stub);
+            p.line_segment([egui::pos2(c.x - 6.0, c.y + d), egui::pos2(rect.left() + 2.0, c.y + d)], stub);
+            p.line_segment([egui::pos2(c.x + 6.0, c.y + d), egui::pos2(rect.right() - 2.0, c.y + d)], stub);
+        }
+        // Chamfered QFN octagon in copper.
+        let r = 6.2_f32;
+        let k = 2.4_f32;
+        let oct = vec![
+            egui::pos2(c.x - r + k, c.y - r),
+            egui::pos2(c.x + r - k, c.y - r),
+            egui::pos2(c.x + r, c.y - r + k),
+            egui::pos2(c.x + r, c.y + r - k),
+            egui::pos2(c.x + r - k, c.y + r),
+            egui::pos2(c.x - r + k, c.y + r),
+            egui::pos2(c.x - r, c.y + r - k),
+            egui::pos2(c.x - r, c.y - r + k),
+        ];
+        p.add(egui::Shape::convex_polygon(
+            oct,
+            Color32::from_rgb(40, 36, 33),
+            Stroke::new(1.3, COLOR_COPPER),
+        ));
+        // Central live WS2812 lightpipe LED.
+        p.circle_filled(c, 3.2, led_color);
+        p.circle_filled(c, 1.5, blend_opaque(led_color, Color32::WHITE, 0.55));
+    }
+    response
+}
+
+fn draw_header_lid_accent(painter: &egui::Painter, rect: egui::Rect) {
+    let p = painter.with_clip_rect(rect.shrink(1.5));
+    let trace_col = blend_opaque(COLOR_CARD_BG, COLOR_COPPER, 0.14);
+    let stroke = Stroke::new(1.8, trace_col);
+    let rx = rect.right();
+    let ty = rect.top();
+    // Subtle 45-degree radiating PCB traces inspired by v2/RP2040_Case_Lid.stl
+    let paths: &[&[(f32, f32)]] = &[
+        &[(-290.0, 68.0), (-262.0, 40.0), (-210.0, 40.0), (-196.0, 26.0)],
+        &[(-250.0, 68.0), (-224.0, 42.0), (-170.0, 42.0)],
+        &[(-145.0, 0.0), (-145.0, 18.0), (-125.0, 38.0), (-82.0, 38.0)],
+        &[(-118.0, 0.0), (-118.0, 16.0), (-102.0, 32.0), (-42.0, 32.0)],
+        &[(-88.0, 0.0), (-88.0, 14.0), (-64.0, 38.0), (-12.0, 38.0)],
+        &[(-48.0, 68.0), (-26.0, 46.0), (0.0, 46.0)],
+    ];
+    for pts in paths {
+        let screen_pts: Vec<egui::Pos2> = pts
+            .iter()
+            .map(|(dx, dy)| egui::pos2(rx + dx, ty + dy))
+            .collect();
+        p.add(egui::Shape::line(screen_pts, stroke));
+    }
+    // Via pads mirroring the enclosure lid
+    for (dx, dy) in [(-196.0, 26.0), (-170.0, 42.0), (-82.0, 38.0), (-42.0, 32.0)] {
+        let center = egui::pos2(rx + dx, ty + dy);
+        p.circle_filled(center, 3.6, trace_col);
+        p.circle_filled(center, 1.4, COLOR_CARD_BG);
+    }
+}
+
+fn draw_pin1_triangle(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(7.0, 11.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let cy = rect.center().y;
+        let pts = vec![
+            egui::pos2(rect.left(), cy + 3.0),
+            egui::pos2(rect.right(), cy + 3.0),
+            egui::pos2(rect.center().x, cy - 3.0),
+        ];
+        ui.painter()
+            .add(egui::Shape::convex_polygon(pts, COLOR_COPPER, Stroke::NONE));
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(20, 24, 31);
-    visuals.window_fill = Color32::from_rgb(30, 35, 45);
-    visuals.window_stroke = Stroke::new(1.0, COLOR_CARD_BORDER);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 49, 61);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 66, 82);
+    visuals.panel_fill = COLOR_PANEL_BG;
+    visuals.window_fill = Color32::from_rgb(33, 30, 28);
+    visuals.window_stroke = Stroke::new(1.0, blend_opaque(COLOR_CARD_BORDER, COLOR_COPPER, 0.30));
+    visuals.extreme_bg_color = Color32::from_rgb(20, 19, 19);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, COLOR_CARD_BORDER);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(49, 45, 42);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(76, 66, 58));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 58, 52);
+    visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0, blend_opaque(COLOR_CARD_BORDER, COLOR_COPPER, 0.60));
+    visuals.widgets.active.bg_fill = Color32::from_rgb(78, 66, 56);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, COLOR_COPPER);
+    visuals.selection.bg_fill = blend_opaque(COLOR_CARD_BG, COLOR_COPPER, 0.35);
+    visuals.selection.stroke = Stroke::new(1.0, COLOR_COPPER);
     ctx.set_visuals(visuals);
 }
